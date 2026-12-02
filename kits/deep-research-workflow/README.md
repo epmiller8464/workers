@@ -1,0 +1,138 @@
+# Deep Research Workflow
+
+This local iii kit installs one profile, `deep-research-workflow`. It reads a named Kanban card and a selected checkout, then proposes a source-backed task and gives independent reviews of the frozen draft. The operator saves the reviewed contract and approves the exact native Workflow request.
+
+## Install locally
+
+Use iii 0.27.0 or newer with Directory, Harness, IDE, Kanban, Approval Gate, and Workflow already available. The kit adds a profile and declares an empty worker set. It can coexist with the stock Workflow kit.
+
+The tracked offline registry and scratch runner recipe are in the sibling `iii-projects` repository at `features/deep-research-workflow/pilot/packaging-gate/RUNNER.md`. Serve this checkout's kit as `spike/deep-research-workflow@0.1.0` there. Use the engine URL of the isolated runner.
+
+```bash
+iii call --engine "$scratch_url" directory::download-kit kit=spike/deep-research-workflow@0.1.0
+iii call --engine "$scratch_url" directory::kits::apply plan_id="$reviewed_plan_id"
+iii call --engine "$scratch_url" directory::agents::get id=deep-research-workflow
+```
+
+Inspect the install plan before applying it. It should add `agents/deep-research-workflow.md` and propose zero worker changes.
+
+## Prepare a task
+
+Give the profile one card key, the exact checkout root and base SHA from Git, the goal, and any fixed commands or operator-observed results. An example prompt is “Prepare card BOOK-1 for this checkout at the supplied SHA. Preserve the existing recovery oracle. Cite the source for each material claim. Return open questions for unresolved product decisions.”
+
+Send a fresh `harness::send` request with your selected model/provider, the prompt as `message`, and these `options`. Fill in the absolute checkout root and the preparation schema below. The per-send allowlist enforces the read boundary independently of inherited profile preloads.
+
+```json
+{
+  "agent": "deep-research-workflow",
+  "metadata": {"fs_scope": {"root": "/scratch/booking"}},
+  "functions": {
+    "allow": ["coder::tree", "coder::read-file", "coder::search", "kanban::ticket::get"]
+  },
+  "output": {"type": "json", "schema": {}}
+}
+```
+
+Use this schema for a preparation turn. This example restricts executable proof to Shell on the scratch runner.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "base_sha", "work_files", "protected_files", "acceptance", "verification", "evidence", "open_questions"],
+  "properties": {
+    "status": {"type": "string", "enum": ["ready", "needs_input"]},
+    "base_sha": {"type": "string"},
+    "work_files": {"type": "array", "items": {"type": "string"}},
+    "protected_files": {"type": "array", "items": {"type": "string"}},
+    "acceptance": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "text", "verification_ids"],
+      "properties": {
+        "id": {"type": "string"},
+        "text": {"type": "string"},
+        "verification_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+      }
+    }},
+    "verification": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "function_id", "arguments"],
+      "properties": {
+        "id": {"type": "string"},
+        "function_id": {"type": "string", "enum": ["shell::exec"]},
+        "arguments": {
+          "type": "object", "additionalProperties": false,
+          "required": ["command", "args", "timeout_ms"],
+          "properties": {
+            "command": {"type": "string"},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "timeout_ms": {"type": "integer"}
+          }
+        }
+      }
+    }},
+    "evidence": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "line_from", "line_to", "claim"],
+      "properties": {
+        "path": {"type": "string"},
+        "line_from": {"type": "integer"},
+        "line_to": {"type": "integer"},
+        "claim": {"type": "string"}
+      }
+    }},
+    "open_questions": {"type": "array", "items": {"type": "string"}}
+  }
+}
+```
+
+Check that IDs are unique and references resolve, paths are repository-relative and in scope, and write and protected paths are disjoint. Inspect each literal verification. Shell expects `"command": "python3"` and an `args` array starting with the first argument, such as `"-B"`. Omit `cwd` to use the worktree bound to the session. Run the focused check on the approved base to establish whether the observed failure is the intended behavior assertion.
+
+## Review and approve
+
+Add the exact IDs and bodies of material Kanban comments as `material_comments`, sorted by ID. Save the compact, sorted-key UTF-8 JSON of the complete draft and compute its SHA-256. Start three fresh Harness sessions and send each the same frozen bytes and digest. Give each one stance and the same four-function allowlist. For a simple control, use a short Standard review and run the focused proof.
+
+- **Standard** checks the base, setup, paths, and whether each literal command observes its criterion.
+- **Adversarial** describes a concrete false success and the proof that exposes it.
+- **Edge Case** traces incomplete execution and repeat behavior, and surfaces unresolved decisions.
+
+Use the same Harness options with this review schema and a distinct message naming the stance. For example, “Review the frozen draft as Adversarial. Find a plausible result that appears to satisfy the draft while violating its stated outcome. Cite the affected criterion and the check that would expose it.”
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["stance", "draft_sha256", "verdict", "findings"],
+  "properties": {
+    "stance": {"type": "string", "enum": ["standard", "adversarial", "edge_case"]},
+    "draft_sha256": {"type": "string"},
+    "verdict": {"type": "string", "enum": ["pass", "changes", "blocked"]},
+    "findings": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["criterion_id", "evidence", "disposition"],
+      "properties": {
+        "criterion_id": {"type": "string"},
+        "evidence": {"type": "string"},
+        "disposition": {"type": "string"}
+      }
+    }}
+  }
+}
+```
+
+For preparation and review, wait for the correct session and turn to complete. Require a final result with no result error, pending wake or exhausted turn budget. Fetch the complete result and validate it against the schema. Use the full transcript to confirm that each review received the exact frozen draft. The status preview can clip findings and structured output. If verbose status is unavailable, use the terminal assistant JSON for that same turn or the full arguments of its successful structured result submission.
+
+If a schema-constrained turn skips tool calls, first run a read-only turn in the fresh profile session and confirm its source results. Then send the structured request to the same session with its explicit allowlist and output schema. Harness inherits the profile after the first send. Record both turn IDs. For a review, supply the frozen bytes during the source-read turn and confirm those bytes in the transcript.
+
+```bash
+iii call --engine "$scratch_url" harness::status session_id="$session" verbose=true
+iii call --engine "$scratch_url" session::messages session_id="$session" content=full
+```
+
+Corroborate material findings with the pinned source or an observed result. Record the disposition of every finding. Re-read the saved card description and material comments before approving. Material changes require a fresh freeze and the same reviews on the revised bytes.
+
+## Hand off to Workflow
+
+Build the approved snapshot from the reviewed draft and comments. Include the draft digest, approved card key and the SHA-256 of the UTF-8 description returned by Kanban after saving. Canonicalize the snapshot the same way as the draft. For example, in Python use `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`. Record the snapshot digest separately. Pass the snapshot in the native `workflow::start.input`. Bind a node to the inspected worktree at the approved base and use the literal verification requests from the snapshot.
+
+Use a separate dispatch session under manual Approval Gate settings. Correlate the pending start with the matching call ID in the full session transcript. Inspect the complete graph, exact snapshot, worktree binding and permissions before releasing it once. Use the snapshot as the node's contract and the current card as evidence of any change since approval. Before any edit, compare the input in the node's transcript with the approved snapshot and run `git rev-parse --show-toplevel HEAD` from the node without supplying a working directory. If either check differs from the approval, keep writes held. Retain the run ID, diff, checked SHA, and observed proof.

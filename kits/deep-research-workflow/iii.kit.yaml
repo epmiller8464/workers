@@ -1,0 +1,7 @@
+iii: v1
+name: spike/deep-research-workflow
+version: 0.1.0
+iii_engine_version: ">=0.27.0"
+description: Prepare and review one source-backed task for an operator-approved iii Workflow handoff.
+license: Apache-2.0
+workers: {}
