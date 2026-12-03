@@ -14,7 +14,7 @@ pub const LIST_JSON: &str =
 pub const VIEW_ID: &str = "github::pr::view";
 pub const VIEW_DESC: &str =
     "View one pull request with its body, mergeability, review decision, and diff stats.";
-pub const VIEW_JSON: &str = "number,title,state,url,author,headRefName,baseRefName,isDraft,labels,createdAt,updatedAt,body,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,assignees,milestone,mergedAt,closedAt";
+pub const VIEW_JSON: &str = "number,title,state,url,author,headRefName,headRefOid,baseRefName,isDraft,labels,createdAt,updatedAt,body,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,assignees,milestone,mergedAt,closedAt";
 
 pub const CREATE_ID: &str = "github::pr::create";
 pub const CREATE_DESC: &str = "Open a pull request from a head branch. head is required: the worker runs outside any checkout, so gh cannot infer a current branch.";
