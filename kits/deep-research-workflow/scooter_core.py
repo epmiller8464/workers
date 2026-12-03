@@ -171,7 +171,11 @@ def build_start(
         "Make one tool call at a time and wait for its successful result. "
         f"First call kanban::ticket::get with exactly {card_args}. "
         f"Then call coder::read-file with exactly {read_args}. "
-        "Use coder::update-file to author one scoped modification within workflow_input.work_files. "
+        "Author the update from the numbered read. Use coder::update-file with a files array "
+        "containing one object with path and ops. The ops array must contain one object with "
+        "op set to update_lines, from_line and to_line set to the same 1-based line number "
+        "from the read, and content set to your replacement line. Do not put content directly "
+        "on the file object. "
         "Preserve protected files. Stop on failure. Summarize and exit without running other commands."
     )
     return {
