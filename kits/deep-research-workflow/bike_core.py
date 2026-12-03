@@ -125,7 +125,7 @@ def build_bike_start(
         "ambiguous matches. Recovery must leave booking, seat, allocation and hold rows untouched.",
     )
     second["reads"] = ["task1", "proof"]
-    return {
+    request = {
         "title": "Bike booking recovery",
         "input": {"approval_id": approval_id, "repo_id": repo_id, "baseline_sha": baseline},
         "idempotency_key": key,
@@ -154,6 +154,14 @@ def build_bike_start(
             "task2": second,
         },
     }
+    # An existing approval binds the exact graph, including the author instructions.
+    if approval.get("graph_sha256") != digest(graph_projection(request)):
+        second["task"] += (
+            " Use these two indented lines as the entire replacement body:\n"
+            "    from bike_fixture.booking import recover_booking\n"
+            "    return recover_booking(database, member, slot)"
+        )
+    return request
 
 
 def freeze_approval(

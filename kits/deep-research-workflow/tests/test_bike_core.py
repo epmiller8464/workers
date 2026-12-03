@@ -59,9 +59,18 @@ class BikeGraphTests(unittest.TestCase):
         )
         self.assertEqual(request["nodes"]["proof"]["reads"], "task1")
         self.assertEqual(request["nodes"]["task2"]["reads"], ["task1", "proof"])
+        self.assertIn("return recover_booking(database, member, slot)", request["nodes"]["task2"]["task"])
         self.assertEqual(request["nodes"]["proof"]["functions"], [])
         for uid in ("task1", "task2"):
             self.assertEqual(request["nodes"][uid]["functions"], list(AUTHOR_TOOLS))
+
+    def test_preserves_previously_frozen_member_instructions(self):
+        approval = freeze_approval(self.approval, self.checkout, self.policy)
+        graph = approval["graph"]
+        task = graph["nodes"]["task2"]
+        task["task"] = task["task"].split(" Use these two indented lines", 1)[0]
+        approval["graph_sha256"] = digest(graph)
+        self.assertEqual(freeze_approval(approval, self.checkout, self.policy), approval)
 
     def test_detects_graph_changes_and_broadened_permissions(self):
         frozen = freeze_approval(self.approval, self.checkout, self.policy)
