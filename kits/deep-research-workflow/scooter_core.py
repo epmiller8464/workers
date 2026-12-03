@@ -172,10 +172,10 @@ def build_start(
         f"First call kanban::ticket::get with exactly {card_args}. "
         f"Then call coder::read-file with exactly {read_args}. "
         "Author the update from the numbered read. Use coder::update-file with a files array "
-        "containing one object with path and ops. The ops array must contain one object with "
-        "op set to update_lines, from_line and to_line set to the same 1-based line number "
-        "from the read, and content set to your replacement line. Do not put content directly "
-        "on the file object. "
+        "containing one object with path and ops. Use one operation. For a literal substring "
+        "replacement, use op replace, a literal pattern unique to the intended source, "
+        "replacement, and expect_matches set to 1. For replacing a full line, use op update_lines, "
+        "the same 1-based line number for from_line and to_line, and your replacement line as content. "
         "Preserve protected files. Stop on failure. Summarize and exit without running other commands."
     )
     return {
@@ -205,6 +205,34 @@ def launch_claim_key(repo_id: str, task_key: str, base_sha: str, approval_digest
     if not _hex(base_sha, 40) or not _hex(approval_digest, 64):
         raise ValueError("invalid approved base SHA or snapshot digest")
     return digest([repo_id, task_key, base_sha, approval_digest])
+
+
+def scoped_source_operation(operation: object, source: bytes) -> bool:
+    """Recognize one line change or an unambiguous literal substring edit."""
+    if not isinstance(operation, dict):
+        return False
+    if operation.get("op") == "update_lines":
+        return (
+            set(operation) == {"op", "from_line", "to_line", "content"}
+            and type(operation["from_line"]) is int
+            and 0 < operation["from_line"] == operation["to_line"] <= len(source.splitlines())
+            and isinstance(operation["content"], str)
+            and len(operation["content"].splitlines()) == 1
+        )
+    literal = r"[A-Za-z0-9_, =-]+"
+    if operation.get("op") != "replace" or set(operation) != {"op", "pattern", "replacement", "expect_matches"}:
+        return False
+    pattern, replacement = operation["pattern"], operation["replacement"]
+    return (
+        type(operation["expect_matches"]) is int
+        and operation["expect_matches"] == 1
+        and isinstance(pattern, str)
+        and isinstance(replacement, str)
+        and re.fullmatch(literal, pattern) is not None
+        and re.fullmatch(literal, replacement) is not None
+        and pattern != replacement
+        and source.count(pattern.encode("ascii")) == 1
+    )
 
 
 def next_launch_action(

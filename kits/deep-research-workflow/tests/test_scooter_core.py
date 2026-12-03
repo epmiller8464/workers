@@ -12,6 +12,7 @@ from scooter_core import (  # noqa: E402
     match_run,
     next_launch_action,
     publication_blocker,
+    scoped_source_operation,
 )
 
 BASE = "a" * 40
@@ -211,6 +212,16 @@ class LaunchDecisionTests(unittest.TestCase):
             match_run({**locator, "run_id": "wf-original"}, [expected, {**expected, "run_id": "wf-second"}])
         with self.assertRaisesRegex(ValueError, "no matching"):
             match_run({**locator, "run_id": "wf-other"}, [expected])
+
+
+class SourceOperationTests(unittest.TestCase):
+    def test_bounded_literal_edit_preserves_the_existing_declaration(self):
+        source = b'pub const FIELDS: &str = "first,next";\n'
+        operation = {"op": "replace", "pattern": "first,next", "replacement": "first,added,next", "expect_matches": 1}
+        self.assertTrue(scoped_source_operation(operation, source))
+        self.assertFalse(scoped_source_operation(operation, source + source))
+        self.assertFalse(scoped_source_operation(operation | {"pattern": "first.*"}, source))
+        self.assertFalse(scoped_source_operation(operation | {"expect_matches": 2}, source))
 
 
 class PublicationDecisionTests(unittest.TestCase):

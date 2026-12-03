@@ -29,6 +29,7 @@ from scooter_core import (
     match_run,
     next_launch_action,
     publication_blocker,
+    scoped_source_operation,
 )
 
 APPROVALS = "scooter_approvals"
@@ -723,20 +724,14 @@ class LaunchController:
             set(files[0]) == {"path", "ops"} and isinstance(ops, list) and len(ops) == 1,
             "held write must supply one explicit scoped line operation",
         )
-        op = ops[0]
-        require(
-            isinstance(op, dict)
-            and set(op) == {"op", "from_line", "to_line", "content"}
-            and op["op"] == "update_lines"
-            and type(op["from_line"]) is int
-            and 0 < op["from_line"] == op["to_line"]
-            and isinstance(op["content"], str)
-            and len(op["content"].splitlines()) == 1,
-            "held write must replace one numbered line from the source read",
-        )
         source = self.checked_file(relative)
         info = source.stat()
-        before = hashlib.sha256(source.read_bytes()).hexdigest()
+        source_bytes = source.read_bytes()
+        require(
+            scoped_source_operation(ops[0], source_bytes),
+            "held write must be one numbered line or a unique literal replacement",
+        )
+        before = hashlib.sha256(source_bytes).hexdigest()
         reads = [
             (row["function_id"], json.loads(text_of(row)))
             for row in messages
