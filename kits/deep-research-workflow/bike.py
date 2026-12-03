@@ -406,7 +406,7 @@ class BikeController:
             "message": "Call workflow::start once with exactly this JSON.\n" + canonical_bytes(self.start).decode(),
             "options": {
                 "metadata": {"fs_scope": {"root": self.approval["caller_root"]}},
-                "functions": list(CALLER_TOOLS),
+                "functions": {"allow": list(CALLER_TOOLS)},
                 "system_prompt_strategy": "override",
                 "system_prompt": "Call the requested function with exactly the supplied JSON, preserving every field. "
                 "If the operator denies a malformed request, use the corrected JSON.",
