@@ -656,7 +656,7 @@ class LaunchController:
             nodes = self.native.get("workflow_def", run_id)["nodes"]
             require(
                 set(nodes) == {"repair"}
-                and nodes["repair"]["filesystem_root"] == str(self.root)
+                and nodes["repair"]["agent"]["filesystem_root"] == str(self.root)
                 and set(nodes["repair"]["agent"]["functions"]["allow"]) == CHILD_FUNCTIONS,
                 "persisted Workflow node scope or capabilities differ from approval",
             )
