@@ -21,6 +21,7 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import scooter_github
 from scooter_core import (
     build_start,
     canonical_bytes,
@@ -31,6 +32,7 @@ from scooter_core import (
     publication_blocker,
     scoped_source_operation,
 )
+from scooter_github import GitHubDraftSink
 
 APPROVALS = "scooter_approvals"
 LAUNCHES = "scooter_launches"
@@ -1503,6 +1505,8 @@ def _bike_verify(approval, approval_digest, source, candidate, spool, inputs):
     }
     try:
         _proof_require(digest(approval) == approval_digest, "Bike frozen approval digest differs")
+        if "hosted_publication" in approval:
+            receipt["hosted_publication"] = approval["hosted_publication"]
         _proof_require(
             binding.get("approval_sha256") == approval_digest and binding.get("approval_id") == approval["approval_id"]
             and binding.get("repo_id") == approval["repo_id"] and bool(binding.get("run_id")),
@@ -1721,7 +1725,24 @@ class LocalDraftSink:
             _artifact_write(self.drafts / f"draft-{number}.json", draft)
 
 
+def bike_hosted_destination(target):
+    """Bind the upstream transport implementation and GitHub base before native launch."""
+    with Path(scooter_github.__file__).open("rb") as source:
+        adapter_sha256 = file_digest(source, "sha256").hexdigest()
+    return {
+        **{key: target[key] for key in ("repository", "repo_id", "head_owner", "base_ref", "base_sha")},
+        "head_namespace": BIKE_NAMESPACE,
+        "command": "bike.py publish",
+        "adapter_sha256": adapter_sha256,
+    }
+
+
 def _bike_selected_integrated(target, receipt):
+    if "repository" in target:
+        _proof_require(
+            receipt.get("hosted_publication") == bike_hosted_destination(target),
+            "selected Bike proof does not authorize this hosted destination or adapter",
+        )
     _proof_require(
         receipt["stage"] == "integrated"
         and receipt["repo_id"] == target["repo_id"]
@@ -1815,21 +1836,30 @@ def _publish_gate(stage, target, receipt, observed):
 
 def publish_local(target, spool, publisher, sink, *, reconcile=False):
     """Publish to a local test remote. Observe uncertain effects before proceeding."""
+    _proof_require(isinstance(sink, LocalDraftSink), "expected local draft sink")
+    _proof_require(
+        _proof_git_out(sink.remote, "rev-parse", "--is-bare-repository") == "true",
+        "local sink must be a bare repository",
+    )
+    return publish_verified(target, spool, publisher, sink, head_namespace=sink.head_namespace, reconcile=reconcile)
+
+
+def publish_verified(target, spool, publisher, sink, *, head_namespace=HEAD_NAMESPACE, reconcile=False):
+    """Publish the selected proof bundle under the same journal for either transport."""
     spool = _artifact_dir(spool)
     publisher = _artifact_dir(publisher)
     _proof_require(
-        _proof_git_out(publisher, "rev-parse", "--is-bare-repository") == "true"
-        and _proof_git_out(sink.remote, "rev-parse", "--is-bare-repository") == "true",
-        "publisher and local sink must be bare repositories",
+        _proof_git_out(publisher, "rev-parse", "--is-bare-repository") == "true",
+        "publisher must be a bare repository",
     )
     _proof_require(
-        isinstance(sink, LocalDraftSink)
-        and target["authorization_confirmed"] is True
+        target["authorization_confirmed"] is True
         and _sha40(target["candidate_sha"])
         and _sha40(target["base_sha"])
         and target["base_ref"].startswith("refs/heads/")
-        and target["head_ref"] == sink.head_namespace + target["candidate_sha"],
-        "publication requires explicit local authorization and a commit-specific head",
+        and head_namespace in (HEAD_NAMESPACE, BIKE_NAMESPACE)
+        and target["head_ref"] == head_namespace + target["candidate_sha"],
+        "publication requires explicit authorization and a commit-specific head",
     )
     _proof_git(publisher, "check-ref-format", target["base_ref"])
     _proof_git(publisher, "check-ref-format", target["head_ref"])
@@ -1924,6 +1954,7 @@ def main(argv=None):
     publish_command.add_argument("--publisher", type=Path, required=True)
     publish_command.add_argument("--local-remote", type=Path)
     publish_command.add_argument("--local-drafts", type=Path)
+    publish_command.add_argument("--github", action="store_true", help="publish to the authorized GitHub repository")
     publish_command.add_argument("--reconcile", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1945,10 +1976,15 @@ def main(argv=None):
                 read_private(args.inputs),
             )
         else:
-            require(args.local_remote and args.local_drafts, "hosted writes are disabled pending qualification")
             target = read_private(args.authorization)
-            sink = LocalDraftSink(args.local_remote, args.local_drafts, target["repo_id"], target["head_owner"])
-            result = publish_local(target, args.spool, args.publisher, sink, reconcile=args.reconcile)
+            if args.github:
+                require(not (args.local_remote or args.local_drafts), "choose one publication destination")
+                sink = GitHubDraftSink(target, args.publisher)
+                result = publish_verified(target, args.spool, args.publisher, sink, reconcile=args.reconcile)
+            else:
+                require(args.local_remote and args.local_drafts, "specify the local sink or explicitly select --github")
+                sink = LocalDraftSink(args.local_remote, args.local_drafts, target["repo_id"], target["head_owner"])
+                result = publish_local(target, args.spool, args.publisher, sink, reconcile=args.reconcile)
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(json.dumps({"status": "blocked", "reason": str(error)}))
         return 1

@@ -30,11 +30,14 @@ from bike_core import (
     proposed_edit,
 )
 from scooter import (
+    BIKE_NAMESPACE,
     Blocked,
     Native,
+    bike_hosted_destination,
     opening_snapshot,
     original_result,
     private_dir,
+    publish_verified,
     read_private,
     require,
     sync_dir,
@@ -42,6 +45,7 @@ from scooter import (
     wait_until,
 )
 from scooter_core import canonical_bytes
+from scooter_github import GitHubDraftSink
 
 STORE_MOUNT = "/run/iii/booking-proof"
 RECORD_LIMIT = 64 * 1024
@@ -274,8 +278,22 @@ def prepare_approval(
     base = draft["base_sha"]
     require(is_hex(baseline, 40) and is_hex(base, 40), "invalid local baseline commit")
     git(first, "merge-base", "--is-ancestor", base, baseline)
-    digest = _file_sha(runtime_manifest)
+    runtime_bytes = runtime_manifest.read_bytes()
+    digest = _digest(runtime_bytes)
     require(draft.get("runtime_manifest_sha256", digest) == digest, "runtime manifest differs from the approved bytes")
+    approved_draft = dict(draft) | {"runtime_manifest_sha256": digest}
+    hosted = json.loads(runtime_bytes).get("hosted_publication")
+    if hosted is not None:
+        require(
+            hosted == bike_hosted_destination(hosted)
+            and hosted["repo_id"] == draft["repo_id"]
+            and hosted["base_sha"] == base
+            and draft.get("hosted_publication", hosted) == hosted,
+            "hosted publication differs from the approved repository, base or adapter",
+        )
+        approved_draft["hosted_publication"] = hosted
+    else:
+        require("hosted_publication" not in draft, "hosted publication must be pinned in the runtime manifest")
     observed = {
         "repo_id": draft["repo_id"],
         "baseline_sha": baseline,
@@ -284,7 +302,7 @@ def prepare_approval(
         "task2_checkout": str(second),
         "clean": _detached(second) and all(_clean(root) and _head(root) == baseline for root in (first, second)),
     }
-    approval = freeze_approval(dict(draft) | {"runtime_manifest_sha256": digest}, observed, caller_policy)
+    approval = freeze_approval(approved_draft, observed, caller_policy)
     _check_scope(first, approval)
     _check_scope(second, approval)
     return approval
@@ -784,9 +802,14 @@ class BikeController:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--store", required=True, type=Path)
-    parser.add_argument("--runtime-manifest", required=True, type=Path)
+    parser.add_argument("--store", type=Path)
+    parser.add_argument("--runtime-manifest", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
+    publish = commands.add_parser("publish")
+    publish.add_argument("--authorization", required=True, type=Path)
+    publish.add_argument("--spool", required=True, type=Path)
+    publish.add_argument("--publisher", required=True, type=Path)
+    publish.add_argument("--reconcile", action="store_true")
     freeze = commands.add_parser("freeze")
     freeze.add_argument("--draft", required=True, type=Path)
     freeze.add_argument("--caller-policy", required=True, type=Path)
@@ -806,6 +829,16 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--receipt", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.command == "publish":
+            target = read_private(args.authorization)
+            sink = GitHubDraftSink(target, args.publisher)
+            result = publish_verified(
+                target, args.spool, args.publisher, sink, head_namespace=BIKE_NAMESPACE, reconcile=args.reconcile,
+            )
+            print(canonical_bytes(result).decode())
+            return 0
+        if args.store is None or args.runtime_manifest is None:
+            parser.error("--store and --runtime-manifest are required for native operator commands")
         store = ProtectedStore(args.store)
         if args.command == "freeze":
             draft = read_private(args.draft)

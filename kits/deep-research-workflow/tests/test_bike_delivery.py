@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -15,7 +16,7 @@ from bike import (  # noqa: E402
     prepare_approval,
 )
 from bike_core import EDIT_PATHS  # noqa: E402
-from scooter import Blocked, _bike_suite_status  # noqa: E402
+from scooter import Blocked, _bike_selected_integrated, _bike_suite_status, bike_hosted_destination  # noqa: E402
 
 
 class ProtectedStoreTests(unittest.TestCase):
@@ -134,12 +135,32 @@ class ScopedGitTests(unittest.TestCase):
         approval = prepare_approval(draft, policy, manifest)
         self.assertEqual(approval["baseline_sha"], self.baseline)
         self.assertEqual(approval["task2_checkout"], str(self.second))
+        hosted = bike_hosted_destination({
+            "repository": "example/workers", "repo_id": draft["repo_id"], "head_owner": "example",
+            "base_ref": "refs/heads/scooter", "base_sha": self.baseline,
+        })
+        manifest.write_text(json.dumps({"hosted_publication": hosted}))
+        self.assertEqual(prepare_approval(draft, policy, manifest)["hosted_publication"], hosted)
+        manifest.write_text(json.dumps({"hosted_publication": hosted | {"repo_id": "different"}}))
+        with self.assertRaisesRegex(Blocked, "hosted publication differs"):
+            prepare_approval(draft, policy, manifest)
+        manifest.write_bytes(b"{}")
         (self.second / "unexpected").write_text("untracked")
         with self.assertRaisesRegex(ValueError, "unqualified"):
             prepare_approval(draft, policy, manifest)
 
 
 class BikeSuiteEvidenceTests(unittest.TestCase):
+    def test_hosted_publication_requires_the_frozen_destination_and_adapter(self):
+        target = {
+            "repository": "example/workers", "repo_id": "1234", "head_owner": "example",
+            "base_ref": "refs/heads/scooter", "base_sha": "a" * 40,
+        }
+        frozen = bike_hosted_destination(target)
+        for pin in ({}, *(frozen | {key: "changed"} for key in frozen)):
+            with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, "hosted destination or adapter"):
+                _bike_selected_integrated(target, {"hosted_publication": pin})
+
     def test_only_each_named_executed_case_can_authorize_proof(self):
         check = {"cases": ["test_original", "test_absent"]}
         original = "test_original (test_bike_booking.BookingRecoveryTests.test_original) ... ok"
