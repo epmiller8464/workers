@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "image": "python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64",
+  "image_id": "sha256:4eee15a53627d0220cd72cc3e8f7ddb6470faa49caac1cfcaba4902b88fb617f",
+  "platform": "linux/arm64",
+  "python": "3.12.16",
+  "sqlite": "3.40.1",
+  "runtime_files": {
+    "/usr/local/bin/python3.12": "7863a4d5e03fde7791c7f8c2c304cf3522f435e19745364ad18a6b7a0458af57",
+    "/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-aarch64-linux-gnu.so": "c2c8ad8f9b19a9efe2d0b6df304e48a2c968ba43966aa65793aaa4f7365bfb96"
+  },
+  "scenario": {
+    "candidate_argv": ["python3", "-B", "-m", "bike_fixture.member_flow"],
+    "observer_argv": ["python3", "-B", "/proof-bin/verifier.py", "--observe"],
+    "candidate_cwd": "/source/kits/deep-research-workflow/tests",
+    "database": "/data/booking.sqlite3",
+    "phases": ["after_drop", "reload", "retry_1", "retry_2"]
+  },
+  "checks": {
+    "task1-recovery": {
+      "argv": ["python3", "-B", "-m", "unittest", "-v", "test_bike_booking.BookingRecoveryTests"],
+      "cwd": "/source/kits/deep-research-workflow/tests",
+      "timeout": 30,
+      "cases": ["test_returns_unique_committed_booking", "test_missing_booking", "test_wrong_member_or_slot", "test_ambiguous_rows"]
+    },
+    "task2-member": {
+      "argv": ["python3", "-B", "-m", "unittest", "-v", "test_bike_booking.MemberRecoveryTests"],
+      "cwd": "/source/kits/deep-research-workflow/tests",
+      "timeout": 30,
+      "cases": ["test_reload_returns_original", "test_retry_returns_original", "test_absent_booking_cannot_reserve"]
+    },
+    "feature-reload-retries": {
+      "argv": ["python3", "-B", "/proof-bin/verifier.py", "--checkout", "/source"],
+      "cwd": "/",
+      "timeout": 90,
+      "cases": ["after_drop", "reload", "retry_1", "retry_2"]
+    }
+  },
+  "recipes": {
+    "task1": ["task1-recovery"],
+    "integrated": ["task1-recovery", "task2-member", "feature-reload-retries"]
+  }
+}

@@ -1240,8 +1240,353 @@ def _proof_bundle(source, attempt, candidate_sha):
         return file_digest(handle, "sha256").hexdigest()
 
 
+BIKE_NAMESPACE = "refs/heads/ericmiller/drw-bike-feature-to-pr/publish/"
+BIKE_TESTS = "kits/deep-research-workflow/tests"
+BIKE_FIXTURE = f"{BIKE_TESTS}/bike_fixture"
+BIKE_BOOKING = f"{BIKE_FIXTURE}/booking.py"
+BIKE_MEMBER = f"{BIKE_FIXTURE}/member.py"
+BIKE_FLOW = f"{BIKE_FIXTURE}/member_flow.py"
+BIKE_PROTECTED = {
+    f"{BIKE_TESTS}/test_bike_booking.py",
+    *(f"{BIKE_FIXTURE}/{path}" for path in (
+        "seed.sql", "seed.py", "member_flow.py", "verifier.py", "verifier-manifest.json", "broken_handoff.patch"
+    )),
+}
+BIKE_PROBE = """import _sqlite3, hashlib, json, pathlib, sqlite3, sys
+paths = [pathlib.Path(p).resolve() for p in (sys.executable, _sqlite3.__file__)]
+print(json.dumps({
+    "python": sys.version.split()[0],
+    "sqlite": sqlite3.sqlite_version,
+    "files": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths},
+}, sort_keys=True))
+"""
+BIKE_CASE = re.compile(r"^(test_\w+) \(test_bike_booking\.\w+\.\1\) \.\.\. (ok|FAIL|ERROR)$")
+BIKE_PHASES = ("after_drop", "reload", "retry_1", "retry_2")
+
+
+def bike_recipe(manifest, stage):
+    return {
+        "stage": stage,
+        "runtime": {name: manifest[name] for name in (
+            "image", "image_id", "platform", "python", "sqlite", "runtime_files"
+        )},
+        "checks": [
+            {"id": check_id, **manifest["checks"][check_id]}
+            for check_id in manifest["recipes"][stage]
+        ],
+        **({"scenario": manifest["scenario"]} if stage == "integrated" else {}),
+    }
+
+
+def _bike_git_facts(checkout, revision, paths):
+    facts = {}
+    for path in paths:
+        normalized = Path(path)
+        _proof_require(
+            isinstance(path, str) and not normalized.is_absolute()
+            and normalized.as_posix() == path and not {".git", ".."} & set(normalized.parts),
+            "invalid Bike protected path",
+        )
+        tree_row = _proof_git_out(checkout, "ls-tree", revision, "--", path)
+        metadata, separator, observed_path = tree_row.partition("\t")
+        _proof_require(separator and path == observed_path, f"missing Bike protected path {path}")
+        mode, kind, oid = metadata.split()
+        _proof_require(kind == "blob" and mode in {"100644", "100755"} and _sha40(oid), f"invalid Git blob at {path}")
+        facts[path] = {"mode": mode, "oid": oid}
+    return facts
+
+
+def _bike_changed_paths(source, before, after):
+    raw = _proof_git(source, "diff", "--name-only", "--no-renames", "-z", before, after, "--").stdout
+    return set(filter(None, raw.split("\0")))
+
+
+def _bike_stage_checkout(source, checkout, candidate, approval, stage, selected, control):
+    baseline = approval["baseline_sha"]
+    _proof_require(_sha40(baseline) and _sha40(candidate), "invalid Bike Git pins")
+    _proof_require(
+        _proof_git_out(source, "rev-parse", "HEAD^{commit}") == candidate
+        and _proof_git_out(source, "status", "--porcelain=v1", "-z", "--untracked-files=all") == "",
+        "Bike source HEAD is dirty or differs from the candidate",
+    )
+    _proof_require(
+        _proof_git_out(source, "merge-base", baseline, approval["base_sha"]) == approval["base_sha"],
+        "reviewed Bike baseline differs from the approved upstream base",
+    )
+    _proof_require(
+        stage == "task1" and not control or stage == "integrated" and isinstance(selected, dict),
+        "integrated verification requires the selected Task 1 receipt",
+    )
+    first = candidate if stage == "task1" else selected["task1_commit"]
+    healthy = candidate
+    if control:
+        healthy = _proof_git_out(source, "rev-parse", f"{candidate}^1")
+        _proof_require(_bike_changed_paths(source, healthy, candidate) == {BIKE_FLOW}, "invalid Bike control delta")
+        previous = _proof_git(source, "show", f"{healthy}:{BIKE_FLOW}").stdout
+        observed = _proof_git(source, "show", f"{candidate}:{BIKE_FLOW}").stdout
+        anchor = "DUPLICATE_ON_RETRY_2 = False"
+        _proof_require(
+            previous.count(anchor) == 1 and observed == previous.replace(anchor, "DUPLICATE_ON_RETRY_2 = True", 1),
+            "Bike control must change only the protected retry flag",
+        )
+    _proof_require(
+        _sha40(first) and _proof_git_out(source, "rev-list", "--parents", "-n", "1", first) == f"{first} {baseline}"
+        and _bike_changed_paths(source, baseline, first) == {BIKE_BOOKING},
+        "Task 1 commit does not contain the exact approved scope",
+    )
+    if stage == "integrated":
+        _proof_require(
+            _proof_git_out(source, "rev-list", "--parents", "-n", "1", healthy) == f"{healthy} {first}"
+            and _bike_changed_paths(source, first, healthy) == {BIKE_MEMBER},
+            "Task 2 commit does not extend the selected Task 1 commit within scope",
+        )
+    protected = approval["protected_blobs"]
+    _proof_require(isinstance(protected, dict) and BIKE_PROTECTED <= set(protected), "missing protected Bike files")
+    baseline_facts = _bike_git_facts(source, baseline, protected)
+    _proof_require(baseline_facts == protected, "Bike approval does not match the frozen baseline")
+    _proof_require(_bike_git_facts(source, healthy, protected) == protected, "protected Bike files changed")
+    for path in (BIKE_BOOKING, BIKE_MEMBER):
+        mode = _bike_git_facts(source, candidate, [path])[path]["mode"]
+        baseline_mode = _bike_git_facts(source, baseline, [path])[path]["mode"]
+        _proof_require(mode == baseline_mode, "Bike edit changed the file mode")
+    _proof_git(checkout, "init", "--quiet", "--template=")
+    _proof_git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1", "--no-write-fetch-head",
+               "--no-recurse-submodules", str(source), candidate)
+    _proof_git(checkout, "checkout", "--quiet", "--detach", candidate)
+    facts = _bike_git_facts(checkout, "HEAD", protected)
+    if control:
+        _proof_require(facts[BIKE_FLOW]["mode"] == protected[BIKE_FLOW]["mode"], "Bike control changed file mode")
+        _proof_require(
+            all(facts[path] == expected for path, expected in protected.items() if path != BIKE_FLOW),
+            "unapproved Bike control changes",
+        )
+    else:
+        _proof_require(facts == protected, "detached Bike checkout differs from reviewed protected files")
+    return facts
+
+
+def _bike_container(image, argv, cwd="/", *, checkout=None, proof_bin=None, data=None, data_readonly=False,
+                    input_text=None, timeout=30):
+    container = f"bike-proof-{uuid.uuid4().hex}"
+    args = [
+        "docker", "run", "--rm", "--name", container, "--pull", "never", "--platform", "linux/arm64",
+        "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+        "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", cwd,
+    ]
+    for host, guest, readonly in ((checkout, "/source", True), (proof_bin, "/proof-bin", True),
+                                  (data, "/data", data_readonly)):
+        if host is not None:
+            mount = f"type=bind,src={host},dst={guest}" + (",readonly" if readonly else "")
+            args.extend(("--mount", mount))
+    if data is not None and not data_readonly:
+        args.extend(("--env", "TMPDIR=/data"))
+    if input_text is not None:
+        args.append("--interactive")
+    try:
+        return subprocess.run(
+            [*args, image, *argv], input=input_text, text=True, capture_output=True, check=False, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False, timeout=10)
+        raise
+
+
+def _bike_runtime(recipe):
+    expected = recipe["runtime"]
+    image = expected["image"]
+    _proof_require(re.fullmatch(r"python@sha256:[0-9a-f]{64}", image), "Bike verifier image must be digest-pinned")
+    inspected = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", image],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    _proof_require(
+        inspected.returncode == 0 and inspected.stdout.strip() == f"{expected['image_id']} {expected['platform']}"
+        and expected["platform"] == "linux/arm64",
+        "cached Bike verifier image identity differs",
+    )
+    probe = _bike_container(image, ["python3", "-B", "-c", BIKE_PROBE])
+    _proof_require(probe.returncode == 0, "pinned Bike interpreter probe failed")
+    observed = json.loads(probe.stdout)
+    _proof_require(
+        observed == {"python": expected["python"], "sqlite": expected["sqlite"], "files": expected["runtime_files"]},
+        "pinned Bike interpreter or SQLite identity differs",
+    )
+    return observed
+
+
+def _bike_suite_status(check, stderr, returncode):
+    cases = check["cases"]
+    lines = stderr.splitlines()
+    observed = [match.groups() for line in lines if (match := BIKE_CASE.fullmatch(line))]
+    summaries = [line for line in lines if re.fullmatch(r"Ran \d+ tests? in [0-9.]+s", line)]
+    if (
+        sorted(name for name, _ in observed) != sorted(cases)
+        or len(summaries) != 1
+        or int(summaries[0].split()[1]) != len(cases)
+    ):
+        return "unavailable", observed
+    outcomes = {result for _, result in observed}
+    if returncode == 0 and outcomes == {"ok"} and lines.count("OK") == 1:
+        return "passed", observed
+    if returncode == 1 and "FAIL" in outcomes and "ERROR" not in outcomes:
+        return "failed", observed
+    return "unavailable", observed
+
+
+def _bike_check_result(check, result):
+    status, cases = _bike_suite_status(check, result.stderr, result.returncode)
+    return {"id": check["id"], "request": check, "status": status, "cases": cases,
+            "exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+
+def _bike_scenario(recipe, check, checkout, proof_bin, data):
+    scenario = recipe["scenario"]
+    image = recipe["runtime"]["image"]
+    phases = scenario["phases"]
+    _proof_require(tuple(phases) == BIKE_PHASES and phases == check["cases"], "Bike scenario phases differ")
+    deadline = time.monotonic() + check["timeout"]
+
+    def remaining():
+        delay = deadline - time.monotonic()
+        _proof_require(delay > 0, "Bike booking scenario timed out")
+        return delay
+
+    observations = []
+    for phase in phases:
+        candidate = _bike_container(
+            image, [*scenario["candidate_argv"], phase, scenario["database"]],
+            scenario["candidate_cwd"], checkout=checkout, data=data, timeout=remaining(),
+        )
+        _proof_require(candidate.returncode == 0, f"candidate booking action {phase} did not execute successfully")
+        action = json.loads(candidate.stdout)
+        fields = {"phase", "returned_id", "http_status"} if phase == "after_drop" else {"phase", "returned_id"}
+        _proof_require(
+            isinstance(action, dict) and action.keys() == fields and action["phase"] == phase,
+            f"unexpected booking action for {phase}",
+        )
+        observed = _bike_container(
+            image, [*scenario["observer_argv"], scenario["database"]],
+            proof_bin=proof_bin, data=data, data_readonly=True, timeout=remaining(),
+        )
+        _proof_require(observed.returncode == 0, f"independent SQLite readback failed at {phase}")
+        observations.append({**action, "rows": json.loads(observed.stdout)})
+    result = _bike_container(
+        image, check["argv"], check["cwd"], checkout=checkout, proof_bin=proof_bin,
+        input_text=canonical_bytes(observations).decode("utf-8"), timeout=remaining(),
+    )
+    report = json.loads(result.stdout)
+    _proof_require(
+        isinstance(report, dict) and [row["phase"] for row in report["observations"]] == phases
+        and (result.returncode, report["result"]) in {(0, "verified"), (1, "failed")},
+        "independent booking proof did not produce the required results",
+    )
+    return {"id": check["id"], "request": check, "status": "passed" if result.returncode == 0 else "failed",
+            "exit_code": result.returncode, "report": report}
+
+
+def _bike_verify(approval, approval_digest, source, candidate, spool, inputs):
+    stage = inputs["stage"]
+    control = inputs.get("control", False)
+    binding = inputs["binding"]
+    selected = inputs.get("selected_task1")
+    spool = _artifact_dir(spool, create=True)
+    source = Path(source).resolve(strict=True)
+    _proof_require(not spool.is_relative_to(source), "verification spool must be outside the Bike candidate")
+    attempt_id = uuid.uuid4().hex
+    attempt = spool / attempt_id
+    attempt.mkdir(mode=0o700)
+    _artifact_sync_dir(spool)
+    receipt = {
+        "attempt_id": attempt_id, "candidate_sha": candidate, "approval_digest": approval_digest,
+        "repo_id": approval["repo_id"], "stage": "control" if control else stage, "binding": binding,
+        "selected_task1": selected, "checks": [], "status": "unavailable", "outcome": "unavailable",
+    }
+    try:
+        _proof_require(digest(approval) == approval_digest, "Bike frozen approval digest differs")
+        _proof_require(
+            binding.get("approval_sha256") == approval_digest and binding.get("approval_id") == approval["approval_id"]
+            and binding.get("repo_id") == approval["repo_id"] and bool(binding.get("run_id")),
+            "Bike proof requires the native run bound to this approval",
+        )
+        if stage == "task1":
+            output_digest = inputs["task1_output_sha256"]
+            _proof_require(re.fullmatch(r"[0-9a-f]{64}", output_digest), "invalid native Task 1 output digest")
+            receipt["task1_output_sha256"] = output_digest
+        if stage == "integrated":
+            original_data = inputs["task1_receipt_bytes"]
+            original = json.loads(original_data)
+            _proof_require(
+                selected == {
+                    "attempt_id": original["attempt_id"], "receipt_sha256": sha256(original_data).hexdigest(),
+                    "task1_commit": original["task1_commit"],
+                } and original["binding"] == binding and original["stage"] == "task1"
+                and original["outcome"] == "verified" and original["recipe_sha256"] == approval["task1_recipe_sha256"]
+                and original["case_ids"] == approval["task1_case_ids"]
+                and original["parent_sha"] == approval["baseline_sha"]
+                and original["head_before"] == original["head_after"] == original["task1_commit"]
+                and original["protected_blobs"] == approval["protected_blobs"]
+                and re.fullmatch(r"[0-9a-f]{64}", original["task1_output_sha256"]),
+                "Bike integrated proof is detached from the selected Task 1 receipt",
+            )
+        with tempfile.TemporaryDirectory(dir=inputs.get("staging_parent")) as temporary:
+            root = Path(temporary).resolve()
+            checkout, proof_bin, data = (root / name for name in ("source", "proof-bin", "data"))
+            for directory in (checkout, proof_bin, data):
+                directory.mkdir()
+            receipt["protected_blobs"] = _bike_stage_checkout(
+                source, checkout, candidate, approval, stage, selected, control,
+            )
+            receipt["head_before"] = receipt["verified_start_sha"] = _proof_git_out(checkout, "rev-parse", "HEAD")
+            for name in ("verifier.py", "seed.sql"):
+                trusted_input = _proof_git(source, "show", f"{approval['baseline_sha']}:{BIKE_FIXTURE}/{name}").stdout
+                (proof_bin / name).write_text(trusted_input, encoding="utf-8")
+            manifest = json.loads(_proof_git(
+                source, "show", f"{approval['baseline_sha']}:{BIKE_FIXTURE}/verifier-manifest.json"
+            ).stdout)
+            recipe = bike_recipe(manifest, stage)
+            receipt["recipe_sha256"] = receipt["proof_digest"] = digest(recipe)
+            _proof_require(
+                receipt["recipe_sha256"] == approval[f"{stage}_recipe_sha256"], "Bike verification recipe drifted",
+            )
+            receipt["recipe"] = recipe
+            receipt["runtime"] = _bike_runtime(recipe)
+            receipt["case_ids"] = [case for check in recipe["checks"] for case in check["cases"]]
+            if stage == "task1":
+                _proof_require(receipt["case_ids"] == approval["task1_case_ids"], "Task 1 case list differs")
+            for check in recipe["checks"]:
+                if check["id"] == "feature-reload-retries":
+                    outcome = _bike_scenario(recipe, check, checkout, proof_bin, data)
+                else:
+                    result = _bike_container(
+                        recipe["runtime"]["image"], check["argv"], check["cwd"], checkout=checkout,
+                        data=data, timeout=check["timeout"],
+                    )
+                    outcome = _bike_check_result(check, result)
+                receipt["checks"].append(outcome)
+            receipt["head_after"] = receipt["verified_end_sha"] = _proof_git_out(checkout, "rev-parse", "HEAD")
+            _proof_require(
+                receipt["head_before"] == receipt["head_after"] == candidate
+                and _proof_git_out(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=all") == "",
+                "detached Bike verifier checkout changed",
+            )
+        statuses = {check["status"] for check in receipt["checks"]}
+        if statuses == {"passed"} and not control:
+            if stage == "integrated":
+                receipt["bundle_sha256"] = _proof_bundle(source, attempt, candidate)
+            receipt["status"] = receipt["outcome"] = "verified"
+        elif "unavailable" not in statuses and "failed" in statuses:
+            receipt["status"] = receipt["outcome"] = "failed"
+    except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
+        receipt["reason"] = str(error)
+        (attempt / "candidate.bundle").unlink(missing_ok=True)
+    _artifact_write(attempt / "receipt.json", receipt)
+    return receipt
+
+
 def verify(snapshot, approval_digest, source, candidate_sha, spool, verifier_inputs):
     """Verify one exact commit. An unavailable attempt still gets its own receipt."""
+    if "stage" in verifier_inputs and "task1_recipe_sha256" in snapshot:
+        return _bike_verify(snapshot, approval_digest, source, candidate_sha, spool, verifier_inputs)
     spool = _artifact_dir(spool, create=True)
     source = Path(source).resolve(strict=True)
     _proof_require(not spool.is_relative_to(source), "verification spool must be outside the candidate")
@@ -1306,11 +1651,13 @@ def verify(snapshot, approval_digest, source, candidate_sha, spool, verifier_inp
 class LocalDraftSink:
     """A credential-free file-only test remote and persistent draft API stand-in."""
 
-    def __init__(self, remote, drafts, repo_id, head_owner):
+    def __init__(self, remote, drafts, repo_id, head_owner, *, head_namespace=HEAD_NAMESPACE):
+        _proof_require(head_namespace in {HEAD_NAMESPACE, BIKE_NAMESPACE}, "unsupported local head namespace")
         self.remote = _artifact_dir(remote)
         self.drafts = _artifact_dir(drafts, create=True)
         self.repo_id = repo_id
         self.head_owner = head_owner
+        self.head_namespace = head_namespace
 
     def lookup_ref(self, full_ref):
         response = _proof_git_out(self.remote, "ls-remote", "--refs", str(self.remote), full_ref)
@@ -1331,7 +1678,7 @@ class LocalDraftSink:
             alternate_hooks.returncode == 1
             and hook.resolve() == hook
             and hook.is_file()
-            and hook.read_text() == LOCAL_PROTECTED_HOOK
+            and hook.read_text() == LOCAL_PROTECTED_HOOK.replace(HEAD_NAMESPACE, self.head_namespace)
             and os.access(hook, os.X_OK)
         )
 
@@ -1374,6 +1721,49 @@ class LocalDraftSink:
             _artifact_write(self.drafts / f"draft-{number}.json", draft)
 
 
+def _bike_selected_integrated(target, receipt):
+    _proof_require(
+        receipt["stage"] == "integrated"
+        and receipt["repo_id"] == target["repo_id"]
+        and receipt["binding"]["run_id"] == target["run_id"]
+        and receipt["binding"]["approval_sha256"] == target["approval_digest"]
+        and receipt["selected_task1"]["receipt_sha256"] == target["task1_receipt_sha256"]
+        and receipt["head_before"] == receipt["head_after"] == target["candidate_sha"]
+        and digest(receipt["recipe"]) == receipt["recipe_sha256"] == target["proof_digest"]
+        and receipt["protected_blobs"] == target["protected_blobs"],
+        "selected Bike receipt does not match the final integrated run authorization",
+    )
+    recipe = receipt["recipe"]
+    outcomes = receipt["checks"]
+    _proof_require(
+        [check["id"] for check in recipe["checks"]] == ["task1-recovery", "task2-member", "feature-reload-retries"]
+        and [outcome["request"] for outcome in outcomes] == recipe["checks"]
+        and all(outcome["status"] == "passed" for outcome in outcomes)
+        and receipt["runtime"] == {
+            "python": recipe["runtime"]["python"], "sqlite": recipe["runtime"]["sqlite"],
+            "files": recipe["runtime"]["runtime_files"],
+        },
+        "selected Bike proof is incomplete or differs from the approved runtime",
+    )
+    for outcome in outcomes[:2]:
+        status, _ = _bike_suite_status(outcome["request"], outcome["stderr"], outcome["exit_code"])
+        _proof_require(status == "passed", "selected Bike task did not pass its exact suite")
+    report = outcomes[2]["report"]
+    original = report["original_id"]
+    first, *steps = report["observations"]
+    _proof_require(
+        report["result"] == "verified" and outcomes[2]["exit_code"] == 0
+        and type(original) is int
+        and [row["phase"] for row in report["observations"]] == list(BIKE_PHASES)
+        and first["http_status"] == 503 and first["returned_id"] is None and not first["mismatches"]
+        and first["rows"] == {"booking": [[original, "member-1", "slot-1"]], "seat": [[original]],
+                             "allocation": [[original]], "hold": [[original]]}
+        and all(step["returned_id"] == original and step["rows"] == first["rows"] and not step["mismatches"]
+                for step in steps),
+        "selected Bike receipt lacks the exact booking observations",
+    )
+
+
 def _publish_proof(target, spool, publisher, *, reconcile):
     attempt_id = target["attempt_id"]
     _proof_require(re.fullmatch(r"[0-9a-f]{32}", attempt_id) is not None, "invalid selected attempt ID")
@@ -1391,16 +1781,19 @@ def _publish_proof(target, spool, publisher, *, reconcile):
         ),
         "selected attempt does not match approval",
     )
-    rows = [outcome["request"] for outcome in receipt["checks"]]
-    definitions = _proof_definitions(rows)
-    _proof_require(digest(rows) == target["proof_digest"], "selected frozen proof changed")
-    for outcome, (test, marker) in zip(receipt["checks"], definitions, strict=True):
-        _proof_require(
-            outcome["status"] == "passed"
-            and outcome["environment"] == PROOF_ENV
-            and _proof_passed(outcome, test, marker, test == PROOF_COMMANDS[1][1]),
-            f"invalid selected check evidence for {test}",
-        )
+    if target["head_ref"].startswith(BIKE_NAMESPACE):
+        _bike_selected_integrated(target, receipt)
+    else:
+        rows = [outcome["request"] for outcome in receipt["checks"]]
+        definitions = _proof_definitions(rows)
+        _proof_require(digest(rows) == target["proof_digest"], "selected frozen proof changed")
+        for outcome, (test, marker) in zip(receipt["checks"], definitions, strict=True):
+            _proof_require(
+                outcome["status"] == "passed"
+                and outcome["environment"] == PROOF_ENV
+                and _proof_passed(outcome, test, marker, test == PROOF_COMMANDS[1][1]),
+                f"invalid selected check evidence for {test}",
+            )
     bundle_path = attempt / "candidate.bundle"
     with _artifact_open(bundle_path) as bundle:
         _proof_require(file_digest(bundle, "sha256").hexdigest() == target["bundle_sha256"], "selected bundle changed")
@@ -1435,7 +1828,7 @@ def publish_local(target, spool, publisher, sink, *, reconcile=False):
         and _sha40(target["candidate_sha"])
         and _sha40(target["base_sha"])
         and target["base_ref"].startswith("refs/heads/")
-        and target["head_ref"] == HEAD_NAMESPACE + target["candidate_sha"],
+        and target["head_ref"] == sink.head_namespace + target["candidate_sha"],
         "publication requires explicit local authorization and a commit-specific head",
     )
     _proof_git(publisher, "check-ref-format", target["base_ref"])

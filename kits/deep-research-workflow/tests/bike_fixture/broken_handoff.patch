@@ -1,0 +1,7 @@
+--- a/kits/deep-research-workflow/tests/bike_fixture/member_flow.py
++++ b/kits/deep-research-workflow/tests/bike_fixture/member_flow.py
+@@ -11,3 +11,3 @@
+ SLOT = "slot-1"
+-DUPLICATE_ON_RETRY_2 = False
++DUPLICATE_ON_RETRY_2 = True
+ PHASES = ("after_drop", "reload", "retry_1", "retry_2")

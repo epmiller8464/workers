@@ -105,6 +105,9 @@ pub async fn handle(deps: &Deps, req: SubmitRequest) -> Result<SubmitResponse, E
     let def = crate::state::get_def(&deps.iii, &run_id)
         .await?
         .ok_or_else(|| refuse("its run's definition is gone"))?;
+    if def.required_checkpoint.is_some() || crate::config::checkpoint_only() {
+        return Err(refuse("guarded Workflow nodes cannot submit a result"));
+    }
     let (uid, output) = submitting_node(&record, &def, &session_id).map_err(refuse)?;
     check_result(output, &req.result).map_err(refuse)?;
     crate::state::put_node_result(&deps.iii, &run_id, &uid, &req.result).await?;

@@ -577,6 +577,93 @@ fn pollable(record: &WorkflowRunRecord) -> Vec<(String, String, bool)> {
         .collect()
 }
 
+/// Submitted state is never authoritative in a guarded graph, even if it was
+/// persisted by another worker. Mark it failed before any fallback settlement.
+pub(crate) fn reject_guarded_submissions(
+    def: &WorkflowDef,
+    record: &mut WorkflowRunRecord,
+) -> Vec<String> {
+    if def.required_checkpoint.is_none() && !crate::config::checkpoint_only() {
+        return Vec::new();
+    }
+    let mut sessions = Vec::new();
+    for checkpoint in record.nodes.values_mut().filter(|cp| cp.submitted) {
+        if checkpoint.is_live() {
+            sessions.extend(checkpoint.session_id.clone());
+        }
+        checkpoint.state = NodeState::Failed;
+        checkpoint.result_ref = None;
+        checkpoint.result_error =
+            Some("guarded Workflow attempt contains an unexpected submission".into());
+    }
+    sessions
+}
+
+fn guarded_status(mut status: Value, session: &str, turn: Option<&str>) -> Value {
+    if status.is_null() {
+        return status;
+    }
+    if status["session_id"] != session || turn.is_none() || status["turn_id"].as_str() != turn {
+        return json!({
+            "status": "failed",
+            "result_error": "guarded Workflow status differs from the witnessed session and turn",
+        });
+    }
+    if !status["result_error"].is_null()
+        || !status["failure"].is_null()
+        || !status["stop_reason"].is_null()
+    {
+        return json!({
+            "status": "failed",
+            "result_error": status["result_error"].as_str()
+                .unwrap_or("guarded Workflow turn ended with an error"),
+        });
+    }
+    if matches!(status["status"].as_str(), Some("failed" | "cancelled")) {
+        status["expects_wake"] = false.into();
+    }
+    status
+}
+
+async fn required_proof_result(
+    deps: &crate::functions::Deps,
+    def: &WorkflowDef,
+    record: &WorkflowRunRecord,
+    cfg: &WorkerConfig,
+    now: i64,
+) -> Result<NodeOutcome, WorkflowError> {
+    use crate::checkpoint::ReceiptCheck;
+
+    let bound = match crate::checkpoint::bound_run(def, record) {
+        Ok(Some(bound)) => bound,
+        Ok(None) => {
+            return Ok(NodeOutcome::Failed(
+                "native proof lost its required launch binding".into(),
+            ));
+        }
+        Err(reason) => return Ok(NodeOutcome::Failed(reason)),
+    };
+    let Some(source) = state::get_node_result(&deps.iii, &record.run_id, "task1").await? else {
+        return Ok(NodeOutcome::Failed(
+            "required checkpoint source result is missing".into(),
+        ));
+    };
+    let (timeout_ms, _) = crate::timeout::node_limits(
+        def,
+        "proof",
+        cfg.default_pending_timeout_ms,
+        cfg.max_node_retries,
+    );
+    let expired = record.nodes["proof"].pending_at.is_none_or(|since| {
+        now.saturating_sub(since) >= i64::try_from(timeout_ms).unwrap_or(i64::MAX)
+    });
+    match bound.receipt(record, &source, expired, true) {
+        Ok(ReceiptCheck::Waiting | ReceiptCheck::Busy) => Ok(NodeOutcome::StillRunning),
+        Ok(ReceiptCheck::Verified(reference, _lease)) => Ok(NodeOutcome::Done(json!(reference))),
+        Err(reason) => Ok(NodeOutcome::Failed(reason)),
+    }
+}
+
 /// For each `Running` checkpoint that has a `session_id`, poll
 /// `harness::status` and advance the checkpoint to its terminal state (Done /
 /// Failed / Cancelled).  Skips unknown sessions (null response) and sessions
@@ -596,7 +683,15 @@ pub async fn reconcile_run(
     def: &WorkflowDef,
     record: &mut WorkflowRunRecord,
 ) -> Result<(), WorkflowError> {
-    // Owned, so no &mut reference is held across .await points.
+    let mut leftover = reject_guarded_submissions(def, record);
+    let guarded = def.required_checkpoint.is_some() || crate::config::checkpoint_only();
+    if guarded && def.required_checkpoint.is_none() {
+        for cp in record.nodes.values_mut().filter(|cp| cp.is_live()) {
+            leftover.extend(cp.session_id.clone());
+            cp.state = NodeState::Failed;
+            cp.result_error = Some("persisted required checkpoint marker missing".into());
+        }
+    }
     let running = pollable(record);
 
     let cfg = deps.cfg().await;
@@ -606,7 +701,9 @@ pub async fn reconcile_run(
     // the rest of the run (which previously bubbled up, failed the whole tick, and
     // dead-lettered). Log and move on — the node stays Running and is re-polled
     // next tick; the timeout sweep is the backstop.
+    let checkpoints = &record.nodes;
     let poll = move |uid: &str, session_id: &str| {
+        let turn = checkpoints.get(uid).and_then(|cp| cp.turn_id.as_deref());
         let (uid, session_id) = (uid.to_string(), session_id.to_string());
         async move {
             let request = iii_sdk::CallRequest {
@@ -627,6 +724,13 @@ pub async fn reconcile_run(
                     )
                 })
                 .ok()
+                .map(|response| {
+                    if guarded {
+                        guarded_status(response, &session_id, turn)
+                    } else {
+                        response
+                    }
+                })
         }
     };
     let confirm = || tokio::time::sleep(std::time::Duration::from_millis(SETTLE_CONFIRM_MS));
@@ -634,39 +738,49 @@ pub async fn reconcile_run(
     // Read after the confirm, so node durations include it.
     let now = deps.now_ms();
     let mut cancelled = Vec::new();
-    // Sessions of nodes settled while a wake was still armed.
-    let mut leftover = Vec::new();
-
     for (uid, outcome, armed) in outcomes {
-        let outcome = match outcome {
-            NodeOutcome::Done(res) => match submitted_result(deps, record, &uid).await {
-                Err(_) => NodeOutcome::StillRunning,
-                Ok(Some(value)) => NodeOutcome::Done(value),
-                Ok(None) => match json_node_outcome(def, &uid, res) {
-                    Ok(value) => NodeOutcome::Done(value),
-                    Err(reason) => {
-                        let reason = format!(
-                            "{NOT_SUBMITTED}, and the final message does not settle it either: {reason}"
-                        );
-                        correct_json_node(deps, record, &uid, reason, timeout_ms).await
-                    }
-                },
-            },
-            // A turn that fails after its result was accepted (its closing line, say)
-            // still delivered: settle with that result.
-            outcome @ (NodeOutcome::Failed(_) | NodeOutcome::Transient(_)) => {
-                match submitted_result(deps, record, &uid).await {
+        let outcome = if guarded {
+            match outcome {
+                NodeOutcome::Done(_) if uid == "proof" => {
+                    required_proof_result(deps, def, record, &cfg, now).await?
+                }
+                NodeOutcome::Done(value) if !value.is_string() => {
+                    NodeOutcome::Failed("guarded Workflow result must be native text".into())
+                }
+                NodeOutcome::Transient(reason) => NodeOutcome::Failed(reason),
+                other => other,
+            }
+        } else {
+            match outcome {
+                NodeOutcome::Done(res) => match submitted_result(deps, record, &uid).await {
                     Err(_) => NodeOutcome::StillRunning,
                     Ok(Some(value)) => NodeOutcome::Done(value),
-                    Ok(None) => match outcome {
-                        NodeOutcome::Transient(err) => {
-                            transient_outcome(def, &cfg, record, &uid, err, now)
+                    Ok(None) => match json_node_outcome(def, &uid, res) {
+                        Ok(value) => NodeOutcome::Done(value),
+                        Err(reason) => {
+                            let reason = format!(
+                                "{NOT_SUBMITTED}, and the final message does not settle it either: {reason}"
+                            );
+                            correct_json_node(deps, record, &uid, reason, timeout_ms).await
                         }
-                        failed => failed,
                     },
+                },
+                // A turn that fails after its result was accepted (its closing line, say)
+                // still delivered: settle with that result.
+                outcome @ (NodeOutcome::Failed(_) | NodeOutcome::Transient(_)) => {
+                    match submitted_result(deps, record, &uid).await {
+                        Err(_) => NodeOutcome::StillRunning,
+                        Ok(Some(value)) => NodeOutcome::Done(value),
+                        Ok(None) => match outcome {
+                            NodeOutcome::Transient(err) => {
+                                transient_outcome(def, &cfg, record, &uid, err, now)
+                            }
+                            failed => failed,
+                        },
+                    }
                 }
+                other => other,
             }
-            other => other,
         };
         // Left armed, the wake would run a turn in the session of a settled node.
         if armed && outcome != NodeOutcome::StillRunning {
@@ -816,6 +930,35 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn guarded_status_rejects_error_bearing_and_unwitnessed_turns() {
+        let successful = json!({
+            "session_id":"source", "turn_id":"t0", "status":"completed", "result":"contract"
+        });
+        let outcome = |reply: Value| {
+            status_outcome(&guarded_status(reply, "source", Some("t0")), false, false)
+        };
+        assert_eq!(
+            outcome(successful.clone()),
+            NodeOutcome::Done(json!("contract"))
+        );
+        for (field, value) in [
+            ("session_id", json!("other")),
+            ("turn_id", json!("t1")),
+            ("result_error", json!("bad output")),
+            ("failure", json!({"retryable":true})),
+            ("stop_reason", json!("max_turns")),
+        ] {
+            let mut reply = successful.clone();
+            reply[field] = value;
+            assert!(matches!(outcome(reply), NodeOutcome::Failed(_)), "{field}");
+        }
+        let mut cancelled = successful;
+        cancelled["status"] = json!("cancelled");
+        cancelled["expects_wake"] = json!(true);
+        assert_eq!(outcome(cancelled), NodeOutcome::Cancelled);
+    }
 
     #[test]
     fn completed_without_error_is_done() {
