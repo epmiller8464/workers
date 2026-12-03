@@ -86,6 +86,7 @@ fn three_node_def() -> WorkflowDef {
         },
         default_functions: None,
         max_concurrency: None,
+        required_checkpoint: None,
     }
 }
 
@@ -480,6 +481,7 @@ fn diamond_def() -> WorkflowDef {
         },
         default_functions: None,
         max_concurrency: None,
+        required_checkpoint: None,
     }
 }
 
@@ -694,6 +696,7 @@ fn fanout_empty_def() -> WorkflowDef {
         },
         default_functions: None,
         max_concurrency: None,
+        required_checkpoint: None,
     }
 }
 

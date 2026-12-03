@@ -34,6 +34,11 @@ pub struct WorkerConfig {
     pub inject_guidance: bool,
 }
 
+/// Startup-only authority mode. A live config update must not remove this guard.
+pub(crate) fn checkpoint_only() -> bool {
+    std::env::var_os("WORKFLOW_REQUIRED_CHECKPOINT").is_some()
+}
+
 fn default_pending_timeout_ms() -> u64 {
     1_800_000
 }

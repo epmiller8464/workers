@@ -792,6 +792,7 @@ mod tests {
             },
             default_functions: None,
             max_concurrency: None,
+            required_checkpoint: None,
         }
     }
 

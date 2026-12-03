@@ -128,6 +128,7 @@ for each moved key.
 | `max_concurrency` | no cap | Live node sessions at once (running, or reserved for a send). At least 1. |
 | `default_functions` | everything except `workflow::*`, `configuration::*`, `approval::*`, `harness::hook::*` and `harness::send` | Dispatch policy of every node without `functions`. |
 | `idempotency_key`, `notify` | none | See [Getting the result back](#getting-the-result-back-dont-poll). |
+| `required_checkpoint` | none | Operator approval marker for the [guarded booking checkpoint](#guarded-booking-checkpoint). |
 | `title` | the call's description | Display title of the run, returned by `workflow::list` and `workflow::status`. Trimmed and cut to 80 characters; blank counts as omitted. When an agent omits it, the pre-call hook fills it from the description the agent gave its `workflow::start` call. A repeated `idempotency_key` returns the original run with its original title. |
 
 | Node key | Default | Meaning |
@@ -158,6 +159,42 @@ fanout copies stay on it. It also takes the caller's provider, unless it has a
 `profile` is refused; a `profile` node then runs on the profile's pinned
 model. With `output` omitted, every unread node is required: a failed side
 node fails the run unless it sets `on_error: "continue"`.
+
+### Guarded booking checkpoint
+
+An isolated Workflow process starts with `WORKFLOW_REQUIRED_CHECKPOINT=1` and the
+durable operator proof directory mounted read-only at `/run/iii/booking-proof`.
+The worker accepts only a marked start in this mode. A regular worker refuses
+marked starts and continues accepting ordinary Workflow graphs.
+
+The marker is `{"version":1,"approval_id":"<UUID>","source":"task1","proof":"proof","consumer":"task2"}`.
+The frozen graph uses three text nodes, with `proof` reading `task1`, `task2`
+reading both predecessors, and `output: "task2"`. Use zero refires, strict failures,
+explicit node models and scoped tool lists. The proof node's tool list is empty.
+The caller's canonical directory contains two disjoint author checkout roots.
+
+Workflow validates the exact approved graph, launch input, caller, binary and
+checkout roots before recording a marked start. It waits for the exclusive
+approval claim and native run binding before sending Task 1. A successful proof
+turn waits for the selected operator receipt. Only that receipt can produce the
+proof result. It binds the original Task 1 text, exact candidate commit, named
+checks and protected Git blobs. Structured submissions cannot settle a guarded
+attempt.
+
+Before Task 2's first send, Workflow rechecks the selected receipt and observes its
+clean detached checkout while holding a shared lease. It records the dispatch
+witness before the native call, then keeps the lease through the send. During
+recovery it reads the same receipt and witnesses the original Harness session.
+If a witnessed send has an ambiguous status, the run waits and issues no second
+send. A matching already accepted turn can be adopted after it has begun its
+authorized edit.
+
+The operator owns the proof store. It writes private immutable approval, claim,
+binding, attempt, and selection records. The approval freezes the lease device and
+inode, and both processes lock that same file through their respective mount
+aliases. Keep native State, Queue and the Harness session store available during a
+Workflow process restart. The checkout and receipt must agree before a new child
+send.
 
 ### Fanout
 

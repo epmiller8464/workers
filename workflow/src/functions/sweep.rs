@@ -178,6 +178,18 @@ async fn sweep_one_run(
                 timed_out_any = true;
             }
             crate::timeout::TimeoutAction::Settle => {
+                if def.required_checkpoint.is_some() || crate::config::checkpoint_only() {
+                    if let Some(c) = record.nodes.get_mut(&uid) {
+                        c.state = NodeState::Failed;
+                        c.result_ref = None;
+                        c.result_error = Some(
+                            "guarded Workflow attempt contains an unexpected submission".into(),
+                        );
+                    }
+                    settled.extend(cp.session_id.clone());
+                    timed_out_any = true;
+                    continue;
+                }
                 // The accepted value is already in the node's result slot, so the node
                 // is done with it, as when reconcile settles a submitted node whose
                 // turn failed.
