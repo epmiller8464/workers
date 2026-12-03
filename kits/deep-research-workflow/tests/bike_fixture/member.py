@@ -4,4 +4,5 @@ from pathlib import Path
 
 
 def recover_member_booking(database: Path, member: str, slot: str) -> int | None:
-    return None
+    from bike_fixture.booking import recover_booking
+    return recover_booking(database, member, slot)
