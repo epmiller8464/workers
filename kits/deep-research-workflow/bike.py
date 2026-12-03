@@ -580,7 +580,10 @@ class BikeController:
                 "held tool is stamped with another worktree",
             )
             policy = self.native.policy(sid, set(AUTHOR_TOOLS))
-            require(isinstance(policy, list) or not policy.get("deny"), "author policy differs from the approved graph")
+            require(
+                isinstance(policy, dict) and set(policy.get("deny") or []) == {"router::chat", "router::complete"},
+                "author policy differs from the approved graph",
+            )
             messages = list(self.native.transcript(sid))
             expected_input = self.start["input"]
             if uid == "task2":
