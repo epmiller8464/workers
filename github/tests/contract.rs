@@ -7,6 +7,42 @@ use github::config::Config;
 use github::functions::{catalog, passthrough, pr};
 use serde_json::json;
 
+#[test]
+fn pr_view_requests_head_ref_oid() {
+    let request = pr::ViewRequest {
+        repo: "iii-hq/workers".into(),
+        number: 1998,
+    };
+    let args = pr::view_args(&request);
+    let fields = args
+        .windows(2)
+        .find(|pair| pair[0] == "--json")
+        .expect("PR view requests JSON fields")[1]
+        .split(',')
+        .collect::<Vec<_>>();
+
+    for field in [
+        "number",
+        "headRefName",
+        "baseRefName",
+        "isDraft",
+        "reviewDecision",
+        "mergeable",
+        "mergeStateStatus",
+    ] {
+        assert!(fields.contains(&field), "missing existing PR field {field}");
+    }
+    assert_eq!(
+        fields
+            .iter()
+            .filter(|&&field| field == "headRefOid")
+            .count(),
+        1,
+        "PR view must request headRefOid exactly once"
+    );
+    println!("SCOOTER_CONTRACT_OK");
+}
+
 /// The engine injects `_caller_worker_id` into every payload; typed requests
 /// must tolerate it (serde's default unknown-field behavior — pinned here so
 /// nobody adds `deny_unknown_fields` and breaks every live call).

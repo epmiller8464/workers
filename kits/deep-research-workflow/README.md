@@ -136,3 +136,31 @@ Corroborate material findings with the pinned source or an observed result. Reco
 Build the approved snapshot from the reviewed draft and comments. Include the draft digest, approved card key and the SHA-256 of the UTF-8 description returned by Kanban after saving. Canonicalize the snapshot the same way as the draft. For example, in Python use `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`. Record the snapshot digest separately. Pass the snapshot in the native `workflow::start.input`. Bind a node to the inspected worktree at the approved base and use the literal verification requests from the snapshot.
 
 Use a separate dispatch session under manual Approval Gate settings. Correlate the pending start with the matching call ID in the full session transcript. Inspect the complete graph, exact snapshot, worktree binding and permissions before releasing it once. Use the snapshot as the node's contract and the current card as evidence of any change since approval. Before any edit, compare the input in the node's transcript with the approved snapshot and run `git rev-parse --show-toplevel HEAD` from the node without supplying a working directory. If either check differs from the approval, keep writes held. Retain the run ID, diff, checked SHA, and observed proof.
+
+## Deliver one approved task with Scooter
+
+Use an offline iii runner with a verified local model, manual Approval Gate settings, and a retained file-backed State adapter. Set the adapter's directory explicitly and use a five-second save interval. Give the node only the Kanban read and the scoped IDE read and update capabilities. The operator owns the loopback iii connection and stores control files outside the child checkout.
+
+Save two operator-owned JSON files with mode 0600 under a mode-0700 directory. The approval file contains `repo_id`, `task_key`, `plan_base_sha`, `previous_digest` (null for the initial revision), the prepared `snapshot`, and its `snapshot_sha256`. Use the approved card key for `task_key`. The runner config contains `iii`, `engine`, `worktree`, `feature_branch`, `control_dir`, `state_dir`, and `caller_policy`. The policy supplies the pinned `model` and `provider` plus the exact `allow` list of `workflow::start`, `kanban::ticket::get`, `coder::read-file`, and `coder::update-file`.
+
+```sh
+python3 -B kits/deep-research-workflow/scooter.py dispatch --config "$runner" --approval "$approval"
+python3 -B kits/deep-research-workflow/scooter.py resume --config "$runner" --approval "$approval"
+python3 -B kits/deep-research-workflow/scooter.py resume --config "$runner" --approval "$approval" --advance
+```
+
+Dispatch serializes approval and launch by the original repository and task identity. It confirms the on-disk State record and native readback before caller allocation and before releasing the bound start. Reapproval waits for reconciliation of an earlier active or unknown run. Resume observes the original native caller and run. Use `--advance` to release one held child call after inspecting the read-only observation. An attempted edit is journaled before release. An unclear result with a changed file is quarantined for reconciliation, and the controller issues no repeat write.
+
+The disposable qualification harness restarts State at each durability boundary to check cold recovery, then restarts the pinned workers at a held read to check recovery of the original run. Routine dispatch uses the qualified file and native readback checks. iii manages execution and run recovery.
+
+Run `tests/test_scooter_integration.py --native-case recovery` inside the pinned scratch runner, with the kit on `PYTHONPATH`. The runner uses `/assets/iii`, the loopback engine on port 49134, and State with `file_path: /scratch/retained-state`. Its qualification supervisor watches `/scratch/restart-*.request`. It restarts State for a `state` request or State, Workflow, and Harness for a `workers` request, then writes a sibling `.receipt` with before and after PID maps. Run `checkpoint`, `lost-send`, and `lost-release` in the same mode for the fault cases.
+
+After the operator inspects and commits the observed scoped edit, verify the committed candidate from a separate, trusted checkout of the controller. The verifier stages a detached candidate copy and runs offline. See the exact requests and input pins in the [verifier recipe](tests/scooter-verifier.md). The private verifier input JSON names the staged `engine`, `cargo_seed`, `ui_page`, `ui_styles`, and optionally `staging_parent`.
+
+```sh
+python3 -B kits/deep-research-workflow/scooter.py verify --approval "$approval" \
+  --source "$candidate_checkout" --candidate "$candidate_sha" \
+  --spool "$proof_spool" --inputs "$verifier_inputs"
+```
+
+Each attempt has a distinct receipt in the operator's private spool. A passing receipt binds the exact commit, approved proof requests, observed test results and candidate bundle. A selected blocked attempt stays blocked even when another attempt verified the same commit. The local publication fixture uses a bare Git remote and a file-backed draft sink. Its `publish --reconcile` path reads the effects of the selected attempt. Hosted publication remains disabled pending authorization and verification of the exact base and active head-ref protection.
