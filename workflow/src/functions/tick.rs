@@ -10,6 +10,9 @@ use crate::{
 };
 
 use super::Deps;
+use crate::checkpoint::BoundRun;
+
+type BindRun = fn(&WorkflowDef, &WorkflowRunRecord) -> Result<Option<BoundRun>, String>;
 
 // ---------------------------------------------------------------------------
 // TickDecision
@@ -428,7 +431,13 @@ pub(crate) enum Fired {
 
 /// A status report belongs to the session's current turn. Only the send's
 /// idempotency record identifies the opening turn across a lost reply.
-fn recover_guarded_send(cp: &mut NodeCheckpoint, sid: &str, status: &Value, now: i64) -> Fired {
+async fn recover_guarded_send(
+    deps: &Deps,
+    cp: &mut NodeCheckpoint,
+    sid: &str,
+    status: &Value,
+    dispatch_timeout_ms: u64,
+) -> Fired {
     let Some(original_turn) = status["send_turn_id"].as_str().filter(|id| !id.is_empty()) else {
         return Fired::Waiting;
     };
@@ -439,9 +448,12 @@ fn recover_guarded_send(cp: &mut NodeCheckpoint, sid: &str, status: &Value, now:
         return Fired::Waiting;
     }
     if original_turn != turn {
+        // Stop the owned session while its checkpoint is still live. A crash
+        // here leaves the saved witness available to the next recovery probe.
+        super::harness_stop_session(deps, sid, dispatch_timeout_ms).await;
         return Fired::Blocked("guarded session does not match the original Harness send".into());
     }
-    adopt(cp, Some(turn.to_owned()), now);
+    adopt(cp, Some(turn.to_owned()), deps.now_ms());
     Fired::Running
 }
 
@@ -456,13 +468,14 @@ fn send_failure(error: iii_sdk::Error, guarded: bool) -> Fired {
 /// Send a reserved node's opening turn (`reserve` ran first). A `probe` first asks
 /// `harness::status` and adopts a session that already exists. Harness failures
 /// come back as `Fired::SendError`; only a state error is an `Err`.
-pub(crate) async fn fire_node(
+async fn fire_node(
     deps: &Deps,
     record: &mut WorkflowRunRecord,
     def: &WorkflowDef,
     node_uid: &str,
     results: &BTreeMap<String, Value>,
     probe: bool,
+    bind_run: BindRun,
 ) -> Result<Fired, WorkflowError> {
     let base_id = node_uid.split('#').next().unwrap();
     let node = def
@@ -481,7 +494,7 @@ pub(crate) async fn fire_node(
     let witness = if def.required_checkpoint.is_some() {
         use crate::checkpoint::ReceiptCheck;
 
-        let bound = match crate::checkpoint::bound_run(def, record) {
+        let bound = match bind_run(def, record) {
             Ok(Some(bound)) => bound,
             Ok(None) => return Ok(Fired::Waiting),
             Err(reason) => return Ok(Fired::Blocked(reason)),
@@ -559,7 +572,9 @@ pub(crate) async fn fire_node(
                         ));
                     }
                     let cp = record.nodes.get_mut(node_uid).expect("reserved node");
-                    return Ok(recover_guarded_send(cp, &sid, &resp, deps.now_ms()));
+                    return Ok(
+                        recover_guarded_send(deps, cp, &sid, &resp, dispatch_timeout_ms).await,
+                    );
                 }
                 let turn_id = resp["turn_id"]
                     .as_str()
@@ -805,6 +820,7 @@ async fn fire_ready(
     uids: &[String],
     results: &BTreeMap<String, Value>,
     floor: u64,
+    bind_run: BindRun,
 ) -> Result<(), WorkflowError> {
     let cfg = deps.cfg().await;
     record.status = RunStatus::AwaitingNodes;
@@ -840,7 +856,7 @@ async fn fire_ready(
             continue;
         }
         let probe = probes.contains(uid.as_str());
-        let err = match fire_node(deps, record, def, uid, results, probe).await? {
+        let err = match fire_node(deps, record, def, uid, results, probe, bind_run).await? {
             Fired::Running | Fired::Waiting => continue,
             Fired::Blocked(reason) => {
                 if let Some(cp) = record.nodes.get_mut(uid) {
@@ -935,7 +951,16 @@ pub async fn handle(
             Ok(super::TickResponse { skipped: false })
         }
         TickDecision::Fire(uids) => {
-            fire_ready(deps, &def, &mut record, &uids, &results, floor).await?;
+            fire_ready(
+                deps,
+                &def,
+                &mut record,
+                &uids,
+                &results,
+                floor,
+                crate::checkpoint::bound_run,
+            )
+            .await?;
             Ok(super::TickResponse { skipped: false })
         }
         TickDecision::Park => {
@@ -954,6 +979,10 @@ pub async fn handle(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "guarded_dispatch_tests.rs"]
+mod guarded_dispatch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{
@@ -962,61 +991,6 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::BTreeMap;
-
-    #[test]
-    fn guarded_recovery_only_adopts_the_turn_recorded_for_the_opening_send() {
-        let sid = "wf_run_task2@r0";
-        let original = json!({"session_id": sid, "turn_id": "first", "send_turn_id": "first"});
-        let later = json!({"session_id": sid, "turn_id": "retry", "send_turn_id": "first"});
-        let mut cp = NodeCheckpoint {
-            session_id: Some(sid.to_owned()),
-            sent_at: Some(10),
-            ..Default::default()
-        };
-        assert!(matches!(
-            recover_guarded_send(&mut cp, sid, &later, 20),
-            Fired::Blocked(_)
-        ));
-        let uncorrelated = json!({"session_id": sid, "turn_id": "retry"});
-        assert!(matches!(
-            recover_guarded_send(&mut cp, sid, &uncorrelated, 20),
-            Fired::Waiting
-        ));
-        assert_eq!(cp.state, NodeState::Pending);
-        assert_eq!(cp.turn_id, None);
-
-        assert!(matches!(
-            recover_guarded_send(&mut cp, sid, &original, 20),
-            Fired::Running
-        ));
-        assert_eq!(cp.turn_id.as_deref(), Some("first"));
-        assert_eq!(cp.pending_at, Some(10));
-    }
-
-    #[test]
-    fn guarded_send_fails_on_an_explicit_refusal_and_waits_on_a_lost_reply() {
-        let refusal = iii_sdk::Error::Remote {
-            code: "HANDLER_ERROR".into(),
-            message: "harness/invalid_request: session is read-only".into(),
-            stacktrace: None,
-        };
-        let Fired::SendError(reason) = send_failure(refusal, true) else {
-            panic!("guarded send discarded a definitive rejection");
-        };
-        let mut cp = NodeCheckpoint::default();
-        crate::timeout::apply_send_failure(&mut cp, &reason, 60_000, 10);
-        assert_eq!(cp.state, NodeState::Failed);
-        assert!(
-            cp.result_error
-                .as_deref()
-                .unwrap()
-                .contains("session is read-only")
-        );
-        assert!(matches!(
-            send_failure(iii_sdk::Error::Timeout, true),
-            Fired::Waiting
-        ));
-    }
 
     // -----------------------------------------------------------------------
     // Test helpers
@@ -1089,7 +1063,7 @@ mod tests {
         }
     }
 
-    fn fresh_record() -> WorkflowRunRecord {
+    pub(super) fn fresh_record() -> WorkflowRunRecord {
         WorkflowRunRecord {
             run_id: "run_test".to_string(),
             step: 0,
@@ -2142,7 +2116,7 @@ mod tests {
     /// Deps whose client never connects. Finalizing a run with no Running
     /// node and no `notify` makes no bus call, so the event deliverer sees
     /// every call finalize makes.
-    fn recording_deps(observed: bool) -> (Deps, Arc<RecordingDeliverer>) {
+    pub(super) fn recording_deps(observed: bool) -> (Deps, Arc<RecordingDeliverer>) {
         let events = Arc::new(RecordingDeliverer::new(observed));
         let deps = Deps {
             iii: Arc::new(iii_sdk::IIIClient::new("ws://127.0.0.1:9")),

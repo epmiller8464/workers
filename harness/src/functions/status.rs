@@ -245,11 +245,10 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
         crate::session_status::spawn_project(deps, record.clone());
     }
     let send_turn_id = match req.idempotency_key.as_deref() {
-        Some(key) => crate::state::get_idem(&deps.iii, key, cfg.session_timeout_ms)
-            .await?
-            .filter(|send| send.session_id == req.session_id)
-            .map(|send| send.turn_id),
-        None => None,
+        Some(key) if record.session_id == req.session_id => {
+            crate::state::send_turn_id(&deps.iii, key, &record, cfg.session_timeout_ms).await?
+        }
+        _ => None,
     };
     let queued = if req.verbose {
         Some(crate::state::list_queued(&deps.iii, &req.session_id, cfg.session_timeout_ms).await?)
