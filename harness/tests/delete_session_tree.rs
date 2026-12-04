@@ -3055,6 +3055,7 @@ async fn status_reports_a_session_without_its_prompt_body() {
         &stack.deps,
         harness::functions::status::StatusRequest {
             session_id: "parent".into(),
+            idempotency_key: None,
             verbose: true,
         },
     )

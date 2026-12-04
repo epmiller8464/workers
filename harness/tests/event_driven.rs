@@ -538,12 +538,52 @@ fn park(stack: &Stack, wake: &Binding) {
 async fn status(stack: &Stack) -> harness::functions::status::StatusReport {
     let req = harness::functions::status::StatusRequest {
         session_id: "s_owner".into(),
+        idempotency_key: None,
         verbose: false,
     };
     harness::functions::status::handle(&stack.deps, req)
         .await
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+async fn status_correlates_a_send_key_only_with_its_own_session() {
+    use harness::functions::status::{StatusRequest, handle};
+
+    let stack = Stack::new().await;
+    park(&stack, &wake_binding("sub_wake"));
+    for (key, session) in [("opening", "s_owner"), ("foreign", "s_other")] {
+        stack.store.lock().unwrap().put(
+            "harness_idem",
+            key,
+            json!({"session_id": session, "turn_id": "t_original", "entry_id": "entry", "ts": 1}),
+        );
+    }
+    for (key, expected) in [
+        (Some("opening"), Some("t_original")),
+        (Some("foreign"), None),
+        (Some("missing"), None),
+        (None, None),
+    ] {
+        let report = handle(
+            &stack.deps,
+            StatusRequest {
+                session_id: "s_owner".into(),
+                idempotency_key: key.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let wire = serde_json::to_value(report).unwrap();
+        assert_eq!(wire["turn_id"], "t_parked");
+        assert_eq!(
+            wire.get("send_turn_id"),
+            expected.map(|id| json!(id)).as_ref()
+        );
+    }
 }
 
 /// The live regression: a wake fired while its session's lock was held (a

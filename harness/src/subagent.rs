@@ -800,6 +800,7 @@ async fn seed_child(
     .await?;
 
     let lineage = TurnLineage {
+        opening_send_key: None,
         depth,
         dispatch_only_functions: dispatch_only,
         parent: parent.cloned(),
@@ -1202,6 +1203,7 @@ mod tests {
         TurnRecord {
             turn_id: "t_parent".into(),
             session_id: "s_parent".into(),
+            opening_turn_id: None,
             recall_context: None,
             recall_sent: false,
             status: TurnStatus::AwaitingFunctions,

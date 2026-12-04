@@ -583,6 +583,7 @@ async fn a_compact_send_compacts_on_the_server_and_every_client_hears_about_it()
         &stack.deps,
         StatusRequest {
             session_id: SESSION.into(),
+            idempotency_key: None,
             verbose: true,
         },
     )

@@ -1153,6 +1153,7 @@ async fn recall_delivery_child_lineage_stays_agent_and_legacy_has_no_authority()
         .await;
     let options = stack.record("child").await.options;
     let lineage = crate::functions::send::TurnLineage {
+        opening_send_key: None,
         depth: 1,
         parent: Some(crate::types::turn::ParentLink {
             session_id: "parent".into(),

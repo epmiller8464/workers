@@ -10,6 +10,9 @@ use crate::{
 };
 
 use super::Deps;
+use crate::checkpoint::BoundRun;
+
+type BindRun = fn(&WorkflowDef, &WorkflowRunRecord) -> Result<Option<BoundRun>, String>;
 
 // ---------------------------------------------------------------------------
 // TickDecision
@@ -426,16 +429,53 @@ pub(crate) enum Fired {
     SendError(String),
 }
 
+/// A status report belongs to the session's current turn. Only the send's
+/// idempotency record identifies the opening turn across a lost reply.
+async fn recover_guarded_send(
+    deps: &Deps,
+    cp: &mut NodeCheckpoint,
+    sid: &str,
+    status: &Value,
+    dispatch_timeout_ms: u64,
+) -> Fired {
+    let Some(original_turn) = status["send_turn_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Fired::Waiting;
+    };
+    let Some(turn) = status["turn_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Fired::Waiting;
+    };
+    if status["session_id"] != sid {
+        return Fired::Waiting;
+    }
+    if original_turn != turn {
+        // Stop the owned session while its checkpoint is still live. A crash
+        // here leaves the saved witness available to the next recovery probe.
+        super::harness_stop_session(deps, sid, dispatch_timeout_ms).await;
+        return Fired::Blocked("guarded session does not match the original Harness send".into());
+    }
+    adopt(cp, Some(turn.to_owned()), deps.now_ms());
+    Fired::Running
+}
+
+fn send_failure(error: iii_sdk::Error, guarded: bool) -> Fired {
+    let reason = error.to_string();
+    if guarded && !crate::timeout::is_permanent_send_error(&reason) {
+        return Fired::Waiting;
+    }
+    Fired::SendError(reason)
+}
+
 /// Send a reserved node's opening turn (`reserve` ran first). A `probe` first asks
 /// `harness::status` and adopts a session that already exists. Harness failures
 /// come back as `Fired::SendError`; only a state error is an `Err`.
-pub(crate) async fn fire_node(
+async fn fire_node(
     deps: &Deps,
     record: &mut WorkflowRunRecord,
     def: &WorkflowDef,
     node_uid: &str,
     results: &BTreeMap<String, Value>,
     probe: bool,
+    bind_run: BindRun,
 ) -> Result<Fired, WorkflowError> {
     let base_id = node_uid.split('#').next().unwrap();
     let node = def
@@ -454,7 +494,7 @@ pub(crate) async fn fire_node(
     let witness = if def.required_checkpoint.is_some() {
         use crate::checkpoint::ReceiptCheck;
 
-        let bound = match crate::checkpoint::bound_run(def, record) {
+        let bound = match bind_run(def, record) {
             Ok(Some(bound)) => bound,
             Ok(None) => return Ok(Fired::Waiting),
             Err(reason) => return Ok(Fired::Blocked(reason)),
@@ -509,30 +549,37 @@ pub(crate) async fn fire_node(
     state::put_session_index(&deps.iii, &sid, &record.run_id).await?;
 
     if probe || witness.is_some() {
+        let mut payload = json!({ "session_id": sid });
+        if has_witness {
+            // The opening send uses its deterministic session ID as its key.
+            payload["idempotency_key"] = json!(sid);
+        }
         let status = deps
             .iii
             .call(iii_sdk::CallRequest {
                 function_id: "harness::status".into(),
-                payload: json!({ "session_id": sid }),
+                payload,
                 action: None,
                 timeout_ms: Some(dispatch_timeout_ms),
             })
             .await;
         match status {
             Ok(resp) if !resp.is_null() => {
-                let turn_id = resp["turn_id"].as_str().filter(|id| !id.is_empty());
                 if witness.is_some() {
                     if !has_witness {
                         return Ok(Fired::Blocked(
                             "guarded session exists before dispatch".into(),
                         ));
                     }
-                    // An unknown or contradictory status cannot release another send.
-                    if resp["session_id"] != sid || turn_id.is_none() {
-                        return Ok(Fired::Waiting);
-                    }
+                    let cp = record.nodes.get_mut(node_uid).expect("reserved node");
+                    return Ok(
+                        recover_guarded_send(deps, cp, &sid, &resp, dispatch_timeout_ms).await,
+                    );
                 }
-                let turn_id = turn_id.map(str::to_string);
+                let turn_id = resp["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 if let Some(cp) = record.nodes.get_mut(node_uid) {
                     adopt(cp, turn_id, deps.now_ms());
                 }
@@ -576,8 +623,7 @@ pub(crate) async fn fire_node(
         .await
     {
         Ok(resp) => resp,
-        Err(_) if def.required_checkpoint.is_some() => return Ok(Fired::Waiting),
-        Err(e) => return Ok(Fired::SendError(e.to_string())),
+        Err(error) => return Ok(send_failure(error, def.required_checkpoint.is_some())),
     };
     drop(lease);
 
@@ -774,6 +820,7 @@ async fn fire_ready(
     uids: &[String],
     results: &BTreeMap<String, Value>,
     floor: u64,
+    bind_run: BindRun,
 ) -> Result<(), WorkflowError> {
     let cfg = deps.cfg().await;
     record.status = RunStatus::AwaitingNodes;
@@ -809,7 +856,7 @@ async fn fire_ready(
             continue;
         }
         let probe = probes.contains(uid.as_str());
-        let err = match fire_node(deps, record, def, uid, results, probe).await? {
+        let err = match fire_node(deps, record, def, uid, results, probe, bind_run).await? {
             Fired::Running | Fired::Waiting => continue,
             Fired::Blocked(reason) => {
                 if let Some(cp) = record.nodes.get_mut(uid) {
@@ -904,7 +951,16 @@ pub async fn handle(
             Ok(super::TickResponse { skipped: false })
         }
         TickDecision::Fire(uids) => {
-            fire_ready(deps, &def, &mut record, &uids, &results, floor).await?;
+            fire_ready(
+                deps,
+                &def,
+                &mut record,
+                &uids,
+                &results,
+                floor,
+                crate::checkpoint::bound_run,
+            )
+            .await?;
             Ok(super::TickResponse { skipped: false })
         }
         TickDecision::Park => {
@@ -921,6 +977,10 @@ pub async fn handle(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "guarded_dispatch_tests.rs"]
+mod guarded_dispatch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1003,7 +1063,7 @@ mod tests {
         }
     }
 
-    fn fresh_record() -> WorkflowRunRecord {
+    pub(super) fn fresh_record() -> WorkflowRunRecord {
         WorkflowRunRecord {
             run_id: "run_test".to_string(),
             step: 0,
@@ -2056,7 +2116,7 @@ mod tests {
     /// Deps whose client never connects. Finalizing a run with no Running
     /// node and no `notify` makes no bus call, so the event deliverer sees
     /// every call finalize makes.
-    fn recording_deps(observed: bool) -> (Deps, Arc<RecordingDeliverer>) {
+    pub(super) fn recording_deps(observed: bool) -> (Deps, Arc<RecordingDeliverer>) {
         let events = Arc::new(RecordingDeliverer::new(observed));
         let deps = Deps {
             iii: Arc::new(iii_sdk::IIIClient::new("ws://127.0.0.1:9")),

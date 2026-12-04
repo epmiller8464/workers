@@ -408,6 +408,9 @@ pub struct TurnFailureDetails {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TurnRecord {
     pub turn_id: String,
+    /// Original keyed turn, carried across reseeds. The key itself stays in private State.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_turn_id: Option<String>,
     pub session_id: String,
     /// Resolved from Harness-owned delivery receipts on the active path,
     /// not writer-supplied transcript origin or options metadata. Each step
@@ -689,6 +692,7 @@ pub(crate) mod tests {
         TurnRecord {
             turn_id: "t_1".into(),
             session_id: "s_1".into(),
+            opening_turn_id: None,
             recall_context: None,
             recall_sent: false,
             status: TurnStatus::AwaitingFunctions,

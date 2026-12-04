@@ -842,7 +842,10 @@ async fn start_with_delivery_lock(
                 message: &message,
                 entry_id: entry_id.as_deref(),
                 origin: None,
-                lineage: &TurnLineage::default(),
+                lineage: &TurnLineage {
+                    opening_send_key: req.idempotency_key.clone(),
+                    ..Default::default()
+                },
                 caller_holds_session_lock: caller_holds_target_session_lock,
                 skills_explicit: req
                     .options
@@ -1239,6 +1242,8 @@ fn latest_seed_record<'a>(
 // reused a live session id.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TurnLineage {
+    /// Candidate opening key from harness::send. Only the first seed consumes it.
+    pub opening_send_key: Option<String>,
     pub depth: u32,
     pub parent: Option<ParentLink>,
     pub display_parent_session_id: Option<String>,
@@ -1269,6 +1274,7 @@ impl TurnLineage {
     /// grants into native tools on the continued turn.
     pub(crate) fn continuing(record: &TurnRecord) -> Self {
         Self {
+            opening_send_key: None,
             depth: record.depth,
             parent: record.parent.clone(),
             display_parent_session_id: record.display_parent_session_id.clone(),
@@ -2152,7 +2158,25 @@ pub(crate) async fn seed_new(
     let function_contract_ledger = carried_contract_ledger(prior);
     let skill_ack = prior.and_then(|record| record.skill_ack.clone());
     let skills_started = prior.is_some_and(|record| record.skills_started);
+    let opening_turn_id = if let Some(previous) = prior {
+        previous.opening_turn_id.clone()
+    } else if let Some(key) = &lineage.opening_send_key {
+        // Prepare the private association before the first durable turn can run.
+        // Status accepts it only once this same turn ID appears in the session.
+        crate::state::prepare_opening_send(
+            &deps.iii,
+            session_id,
+            key,
+            &turn_id,
+            cfg.session_timeout_ms,
+        )
+        .await?;
+        Some(turn_id.clone())
+    } else {
+        None
+    };
     let record = TurnRecord {
+        opening_turn_id,
         turn_id: turn_id.clone(),
         session_id: session_id.to_string(),
         recall_context: None,
@@ -2899,6 +2923,7 @@ mod tests {
         TurnRecord {
             turn_id: "t_1".into(),
             session_id: "s_1".into(),
+            opening_turn_id: None,
             recall_context: None,
             recall_sent: false,
             status: TurnStatus::Completed,

@@ -78,6 +78,7 @@ pub struct ProtectedBlob {
     oid: String,
 }
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Debug, Deserialize)]
 struct Approval {
     version: u8,
@@ -806,6 +807,27 @@ pub(crate) enum ReceiptCheck {
 }
 
 impl BoundRun {
+    #[cfg(test)]
+    pub(crate) fn for_dispatch_test(run: &WorkflowRunRecord, uid: &str) -> Self {
+        Self {
+            root: Path::new("/test-proof"),
+            approval: Approval {
+                task1_checkout: PathBuf::from("/test-checkout"),
+                ..Default::default()
+            },
+            binding: Binding {
+                version: 1,
+                approval_id: "approved".into(),
+                approval_sha256: "a".repeat(64),
+                repo_id: "repo".into(),
+                run_id: run.run_id.clone(),
+                caller_session_id: "caller".into(),
+                idempotency_key: "launch".into(),
+                sessions: [(uid.into(), attempt_session_id(&run.run_id, uid, 0))].into(),
+            },
+        }
+    }
+
     pub(crate) fn witness(&self, uid: &str, proof: Option<ReceiptReference>) -> DispatchWitness {
         let checkout = match uid {
             "task1" => &self.approval.task1_checkout,
@@ -900,10 +922,10 @@ impl BoundRun {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn graph() -> Value {
+    pub(crate) fn graph() -> Value {
         json!({
             "required_checkpoint": {
                 "version": 1, "approval_id": "4ca9b022-7d23-420d-a4fd-12c9934510b3",
