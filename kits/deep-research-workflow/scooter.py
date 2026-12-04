@@ -271,9 +271,15 @@ class Native:
                 "conditional Approval Gate allow can release a Scooter call",
             )
         for function in sorted(capabilities):
-            verdict = self.call("approval::evaluate", {
-                "session_id": probe, "namespace": "default", "implicit_namespace": "default", "function_id": function,
-            })
+            verdict = self.call(
+                "approval::evaluate",
+                {
+                    "session_id": probe,
+                    "namespace": "default",
+                    "implicit_namespace": "default",
+                    "function_id": function,
+                },
+            )
             require(verdict["verdict"] == "needs_approval", f"Approval Gate must hold {function}")
 
     def policy(self, session, capabilities):
@@ -447,16 +453,23 @@ class LaunchController:
 
     def check_card(self):
         card = self.native.call("kanban::ticket::get", {"id": self.snapshot["approved_card"]})
+        material = self.snapshot["material_comments"]
+        material_ids = {row["id"] for row in material}
         comments = sorted(
-            ({"id": row["id"], "body": row["body"]} for row in card["comments"]),
+            ({"id": row["id"], "body": row["body"]} for row in card["comments"] if row["id"] in material_ids),
             key=lambda row: row["id"],
         )
         require(
             card["key"] == self.snapshot["approved_card"]
             and hashlib.sha256(card["description"].encode()).hexdigest() == self.snapshot["description_sha256"]
-            and comments == self.snapshot["material_comments"],
+            and comments == material,
             "approved card or its material comments drifted",
         )
+        if "reviewed_comment_ids" in self.snapshot:
+            require(
+                sorted(row["id"] for row in card["comments"]) == sorted(self.snapshot["reviewed_comment_ids"]),
+                "card comments have been added or removed since review",
+            )
 
     def observations(self, record):
         caller = record.get("caller_session_id")
@@ -835,6 +848,8 @@ class LaunchController:
         self.check_checkout(clean=False)
         current = self.checked_file(edit["path"])
         changed = hashlib.sha256(current.read_bytes()).hexdigest()
+        if edit["status"] == "edit_observed" and changed != edit["after_sha256"]:
+            return {"status": "edit_quarantined", "edit": edit, "after_sha256": changed}
         observed = original_result(messages, edit["call_id"])
         if observed is None:
             status = "edit_pending" if changed == edit["before_sha256"] else "edit_quarantined"
@@ -917,6 +932,7 @@ GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_ALLOW_PROTOCOL": "file",
+    "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_TERMINAL_PROMPT": "0",
     "LC_ALL": "C",
 }
@@ -946,11 +962,11 @@ def _proof_require(condition, reason):
         raise ValueError(reason)
 
 
-def _proof_git(path, *args, check=True):
+def _proof_git(path, *args, check=True, binary=False):
     result = subprocess.run(
         ["git", "-C", str(path), *args],
         capture_output=True,
-        text=True,
+        text=not binary,
         env=GIT_ENV,
         timeout=300,
         check=False,
@@ -1092,25 +1108,26 @@ def _proof_passed(outcome, test, marker, native):
 
 def _proof_source_stage(source, checkout, task_base, candidate_sha, snapshot):
     _proof_require(
-        _sha40(task_base)
-        and _sha40(candidate_sha)
-        and _proof_git_out(source, "rev-parse", "HEAD") == candidate_sha
-        and _proof_git(source, "merge-base", "--is-ancestor", task_base, candidate_sha, check=False).returncode == 0,
-        "candidate HEAD or ancestry does not match the approved task base",
+        _sha40(task_base) and _sha40(candidate_sha) and _proof_git_out(source, "rev-parse", "HEAD") == candidate_sha,
+        "candidate HEAD does not match the selected commit",
     )
     _proof_git(checkout, "init", "--quiet", "--template=")
-    for revision in (task_base, candidate_sha):
-        _proof_git(
-            checkout,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--depth=1",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            str(source),
-            revision,
-        )
+    _proof_git(
+        checkout,
+        "-c",
+        "fetch.fsckObjects=true",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        str(source),
+        candidate_sha,
+    )
+    _proof_require(
+        _proof_git(checkout, "merge-base", "--is-ancestor", task_base, candidate_sha, check=False).returncode == 0,
+        "imported candidate does not descend from the approved task base",
+    )
     _proof_git(checkout, "checkout", "--quiet", "--detach", candidate_sha)
     changed = (
         _proof_git(
@@ -1122,15 +1139,15 @@ def _proof_source_stage(source, checkout, task_base, candidate_sha, snapshot):
     _proof_require(
         changed == snapshot["work_files"] == [VIEW_TARGET], "candidate diff does not match the one approved write path"
     )
-    before_view = _proof_git(source, "show", f"{task_base}:{VIEW_TARGET}").stdout
-    after_view = _proof_git(source, "show", f"{candidate_sha}:{VIEW_TARGET}").stdout
-    view_line = next((line for line in before_view.splitlines() if line.startswith("pub const VIEW_JSON: ")), None)
+    before_view = _proof_git(checkout, "cat-file", "blob", f"{task_base}:{VIEW_TARGET}", binary=True).stdout
+    after_view = _proof_git(checkout, "cat-file", "blob", f"{candidate_sha}:{VIEW_TARGET}", binary=True).stdout
+    view_line = next((line for line in before_view.splitlines() if line.startswith(b"pub const VIEW_JSON: ")), None)
     _proof_require(
         view_line is not None
-        and view_line.count("headRefName,baseRefName") == 1
+        and view_line.count(b"headRefName,baseRefName") == 1
         and after_view
         == before_view.replace(
-            view_line, view_line.replace("headRefName,baseRefName", "headRefName,headRefOid,baseRefName"), 1
+            view_line, view_line.replace(b"headRefName,baseRefName", b"headRefName,headRefOid,baseRefName"), 1
         )
         and _proof_git_out(checkout, "ls-tree", task_base, "--", VIEW_TARGET).startswith("100644 blob ")
         and _proof_git_out(checkout, "ls-tree", candidate_sha, "--", VIEW_TARGET).startswith("100644 blob ")
@@ -1329,16 +1346,17 @@ def verify(snapshot, approval_digest, source, candidate_sha, spool, verifier_inp
                 and _proof_git_out(checkout, "status", "--porcelain=v1") == "",
                 "detached verifier checkout changed during proof",
             )
-        unsuccessful = next((row for row in receipt["checks"] if row["status"] != "passed"), None)
-        if unsuccessful is not None:
-            receipt.update(
-                status=unsuccessful["status"],
-                criterion_id=unsuccessful["request"]["id"],
-                reason=f"frozen proof {unsuccessful['request']['id']} was {unsuccessful['status']}",
-            )
-        else:
-            receipt["bundle_sha256"] = _proof_bundle(source, attempt, candidate_sha)
-            receipt["status"] = "verified"
+            unsuccessful = next((row for row in receipt["checks"] if row["status"] != "passed"), None)
+            if unsuccessful is not None:
+                receipt.update(
+                    status=unsuccessful["status"],
+                    criterion_id=unsuccessful["request"]["id"],
+                    reason=f"frozen proof {unsuccessful['request']['id']} was {unsuccessful['status']}",
+                )
+            else:
+                _proof_require(_proof_git_out(source, "rev-parse", "HEAD") == candidate_sha, "candidate HEAD moved")
+                receipt["bundle_sha256"] = _proof_bundle(checkout, attempt, candidate_sha)
+                receipt["status"] = "verified"
     except (OSError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
         receipt["reason"] = str(exc)
         (attempt / "candidate.bundle").unlink(missing_ok=True)
@@ -1402,8 +1420,8 @@ class LocalDraftSink:
         return json.loads(_artifact_read(self.drafts / f"draft-{matches[0]}.json")) if matches else None
 
     def create_draft(self, target):
-        _proof_require(self.lookup_draft(target) is None, "draft already exists")
         with _artifact_lock(self.drafts / ".next-number.lock"):
+            _proof_require(self.lookup_draft(target) is None, "draft already exists")
             numbers = [int(path.stem.removeprefix("draft-")) for path in self.drafts.glob("draft-*.json")]
             number = max(numbers, default=0) + 1
             draft = {key: target[key] for key in ("repo_id", "head_owner", "head_ref", "base_ref", "base_sha")}
@@ -1463,8 +1481,17 @@ def _publish_gate(stage, target, receipt, observed):
     _proof_require(reason is None, reason)
 
 
+def _require_local_destination(target, remote, drafts):
+    _proof_require(
+        target.get("local_remote") == str(Path(remote).absolute())
+        and target.get("local_drafts") == str(Path(drafts).absolute()),
+        "local publication paths differ from the authorized destination",
+    )
+
+
 def publish_local(target, spool, publisher, sink, *, reconcile=False):
     """Publish to a local test remote. Observe uncertain effects before proceeding."""
+    _require_local_destination(target, sink.remote, sink.drafts)
     spool = _artifact_dir(spool)
     publisher = _artifact_dir(publisher)
     _proof_require(
@@ -1496,6 +1523,10 @@ def _publish_locked(target, spool, publisher, sink, journal_path, reconcile):
     binding = {**target, "remote": str(sink.remote), "draft_sink": str(sink.drafts)}
     if os.path.lexists(journal_path):
         journal = json.loads(_artifact_read(journal_path))
+        # Older journals already recorded both paths at the first attempt.
+        recorded = journal["binding"]
+        recorded.setdefault("local_remote", recorded["remote"])
+        recorded.setdefault("local_drafts", recorded["draft_sink"])
         _proof_require(journal["binding"] == binding, "publication journal is bound to a different attempt")
     else:
         journal = {"binding": binding, "ref_phase": "unattempted", "draft_phase": "unattempted"}
@@ -1561,7 +1592,9 @@ def main(argv=None):
         command.add_argument("--config", type=Path, required=True)
         command.add_argument("--approval", type=Path, required=True)
         if phase == "resume":
-            command.add_argument("--advance", metavar="TOKEN", help="release the call identified by resume's advance_token")
+            command.add_argument(
+                "--advance", metavar="TOKEN", help="release the call identified by resume's advance_token"
+            )
     verify_command = commands.add_parser("verify")
     verify_command.add_argument("--approval", type=Path, required=True)
     verify_command.add_argument("--source", type=Path, required=True)
@@ -1597,6 +1630,7 @@ def main(argv=None):
         else:
             require(args.local_remote and args.local_drafts, "hosted writes are disabled pending qualification")
             target = read_private(args.authorization)
+            _require_local_destination(target, args.local_remote, args.local_drafts)
             sink = LocalDraftSink(args.local_remote, args.local_drafts, target["repo_id"], target["head_owner"])
             result = publish_local(target, args.spool, args.publisher, sink, reconcile=args.reconcile)
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:

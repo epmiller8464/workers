@@ -133,6 +133,8 @@ Corroborate material findings with the pinned source or an observed result. Reco
 
 ## Hand off to Workflow
 
+When freezing the approval, include `reviewed_comment_ids` in the snapshot with the IDs of all comments present at review. Scooter checks this inventory for additions and removals, and checks the bodies of the comments listed in `material_comments`. Snapshots created without an inventory still check every frozen material comment.
+
 Build the approved snapshot from the reviewed draft and comments. Include the draft digest, approved card key and the SHA-256 of the UTF-8 description returned by Kanban after saving. Canonicalize the snapshot the same way as the draft. For example, in Python use `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`. Record the snapshot digest separately. Pass the snapshot in the native `workflow::start.input`. Bind a node to the inspected worktree at the approved base and use the literal verification requests from the snapshot.
 
 Use a separate dispatch session under manual Approval Gate settings. Correlate the pending start with the matching call ID in the full session transcript. Inspect the complete graph, exact snapshot, worktree binding and permissions before releasing it once. Use the snapshot as the node's contract and the current card as evidence of any change since approval. Before any edit, compare the input in the node's transcript with the approved snapshot and run `git rev-parse --show-toplevel HEAD` from the node without supplying a working directory. If either check differs from the approval, keep writes held. Retain the run ID, diff, checked SHA, and observed proof.
@@ -164,3 +166,5 @@ python3 -B kits/deep-research-workflow/scooter.py verify --approval "$approval" 
 ```
 
 Each attempt has a distinct receipt in the operator's private spool. A passing receipt binds the exact commit, approved proof requests, observed test results and candidate bundle. A selected blocked attempt stays blocked even when another attempt verified the same commit. The local publication fixture uses a bare Git remote and a file-backed draft sink. Its `publish --reconcile` path reads the effects of the selected attempt. Hosted publication remains disabled pending authorization and verification of the exact base and active head-ref protection.
+
+For local publication, put the canonical absolute paths of the authorized bare repository and draft directory in the authorization JSON as `local_remote` and `local_drafts`. Supply those same paths to `--local-remote` and `--local-drafts`, including when reconciling an earlier attempt.
