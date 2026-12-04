@@ -567,7 +567,7 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
         "run_id": after["run_id"],
         "approval_digest": after["approval_digest"],
     }
-    first_release = controller.resume(advance=True)
+    first_release = controller.resume(advance=after["advance_token"])
     require(first_release["resolved_call"] == held_id, "the original read did not resume")
     read = wait_until(
         lambda: next((hold for hold in [native.pending(child)] if hold and hold["function_call_id"] != held_id), None),
@@ -575,7 +575,7 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
         seconds=120,
     )
     require(read["function_id"] == "coder::read-file", "expected source read before update")
-    source_result = controller.resume(advance=True)
+    source_result = controller.resume(advance=controller.resume()["advance_token"])
     require(source_result["resolved_call"] == read["function_call_id"], "held source read not resumed")
     edit = wait_until(
         lambda: next(
@@ -587,8 +587,9 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
     )
     require(edit["function_id"] == "coder::update-file", "expected one scoped synthetic write")
     native.lost = "edit"
+    edit_token = controller.resume()["advance_token"]
     evidence["injected_lost_edit"] = assert_blocked(
-        lambda: controller.resume(advance=True),
+        lambda: controller.resume(advance=edit_token),
         "injected lost edit result",
     )
     source = controller.root / "fixture.py"
@@ -600,7 +601,7 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
     require(source.read_bytes() == EXPECTED_SOURCE, "unexpected synthetic child diff")
     native.hidden_edit = edit["function_call_id"]
     edits_before = native.counts.copy()
-    unknown = controller.resume(advance=True)
+    unknown = controller.resume()
     require(unknown["status"] == "edit_quarantined", "missing transcript proof did not quarantine the diff")
     same_effects(native, edits_before)
     native.hidden_edit = None

@@ -146,10 +146,10 @@ Save two operator-owned JSON files with mode 0600 under a mode-0700 directory. T
 ```sh
 python3 -B kits/deep-research-workflow/scooter.py dispatch --config "$runner" --approval "$approval"
 python3 -B kits/deep-research-workflow/scooter.py resume --config "$runner" --approval "$approval"
-python3 -B kits/deep-research-workflow/scooter.py resume --config "$runner" --approval "$approval" --advance
+python3 -B kits/deep-research-workflow/scooter.py resume --config "$runner" --approval "$approval" --advance "$advance_token"
 ```
 
-Dispatch serializes approval and launch by the original repository and task identity. It confirms the on-disk State record and native readback before caller allocation and before releasing the bound start. Reapproval waits for reconciliation of an earlier active or unknown run. Resume observes the original native caller and run. Use `--advance` to release one held child call after inspecting the read-only observation. An attempted edit is journaled before release. An unclear result with a changed file is quarantined for reconciliation, and the controller issues no repeat write.
+Dispatch serializes approval and launch by the original repository and task identity. It checks the effective Approval Gate decisions before allocating the caller and before releasing the bound start. Keep the gate configuration fixed on the offline runner throughout the run. Its manual rules must hold the four allowed functions for every argument set. Dispatch also confirms the on-disk State record and native readback at both boundaries. Reapproval waits for reconciliation of an earlier active or unknown run. Inspect the held call and its full `arguments` in the read-only resume output. Pass its `advance_token` to release that specific call. An attempted edit is journaled before release. An unclear result with a changed file is quarantined for reconciliation, and the controller issues no repeat write.
 
 The disposable qualification harness restarts State at each durability boundary to check cold recovery, then restarts the pinned workers at a held read to check recovery of the original run. Routine dispatch uses the qualified file and native readback checks. iii manages execution and run recovery.
 

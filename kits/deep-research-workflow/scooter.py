@@ -238,12 +238,46 @@ class Native:
         result = self.call("approval::resolve", args)
         require(result.get("resolved") is True, "native approval outcome is unresolved")
 
-    def policy(self, session, capabilities):
-        settings = self.call("approval::get-settings", {"session_id": session})["settings"]
+    def require_manual_gate(self, capabilities, session=None):
+        # A fresh session observes the defaults used when Harness allocates the caller or child.
+        probe = session or uuid.uuid4().hex
+        response = self.call("approval::get-settings", {"session_id": probe})
+        require(session is not None or response["source"] == "defaults", "expected fresh gate settings")
+        settings = response["settings"]
         require(
             settings["mode"] == "manual" and not settings["always_allow"] and not settings["approved_always"],
             "native approval settings are broader than reviewed",
         )
+        identity = self.call("approval-gate::configuration-id", {})
+        config = self.call("configuration::get", {"id": identity["id"]})["value"]
+        # evaluate uses concrete arguments. A conditional allow can match a later
+        # model proposal even when evaluation of an empty payload requires a hold.
+        rules = config.get("rules", []) if config is not None else []
+        require(isinstance(rules, list), "invalid Approval Gate rules")
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("action") != "allow" or not rule.get("args"):
+                continue
+            modes = rule.get("modes")
+            if isinstance(modes, list) and "manual" not in modes:
+                continue
+            pattern = rule["function"]
+            if "/" in pattern:
+                namespace, pattern = pattern.split("/", 1)
+                if namespace != "default":
+                    continue
+            matcher = re.escape(pattern).replace(r"\*", ".*")
+            require(
+                not any(re.fullmatch(matcher, function) for function in capabilities),
+                "conditional Approval Gate allow can release a Scooter call",
+            )
+        for function in sorted(capabilities):
+            verdict = self.call("approval::evaluate", {
+                "session_id": probe, "namespace": "default", "implicit_namespace": "default", "function_id": function,
+            })
+            require(verdict["verdict"] == "needs_approval", f"Approval Gate must hold {function}")
+
+    def policy(self, session, capabilities):
+        self.require_manual_gate(capabilities, session)
         turn = self.get("harness_turn", session)
         policy = turn["options"]["functions"]
         allow = policy if isinstance(policy, list) else policy["allow"]
@@ -527,6 +561,7 @@ class LaunchController:
                 return {"status": "reconciled", "run_id": self.locate(existing)}
             self.check_checkout()
             self.check_card()
+            self.native.require_manual_gate(CALLER_FUNCTIONS)
             previous = self.checkpoint.generations((APPROVALS, LAUNCHES))
             if not self.register_approval():
                 previous[APPROVALS] = None
@@ -543,6 +578,7 @@ class LaunchController:
                 self.checkpoint.confirm(
                     "before-send", previous, {APPROVALS: expected, LAUNCHES: {self.claim_key: claim}}
                 )
+                self.native.require_manual_gate(CALLER_FUNCTIONS)
             except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
                 write_private(
                     self.control / f"{self.claim_key}.before-send.json", {"claim": claim, "reason": str(error)}
@@ -598,6 +634,7 @@ class LaunchController:
                 next_launch_action(bound, conditions | {"held_call_matches": True}) == "release",
                 "core withheld Workflow release",
             )
+            self.native.require_manual_gate(CHILD_FUNCTIONS)
             self.native.resolve(caller, hold, "allow")
             run_id = wait_until(lambda: self.observed_run(bound), "original Workflow run", seconds=30)
             launched = bound | {"phase": "running", "run_id": run_id}
@@ -638,7 +675,7 @@ class LaunchController:
         )
         return hold
 
-    def resume(self, advance=False):
+    def resume(self, advance=None):
         with operator_lock(self.checkpoint.directory, "scooter-dispatch.lock"):
             require(
                 self.native.get(APPROVALS, self.approval_key) == self.approval,
@@ -650,6 +687,7 @@ class LaunchController:
             status = self.native.call("workflow::status", {"run_id": run_id, "details": True})
             child = status.get("node_details", {}).get("repair", {}).get("session_id")
             if not child:
+                require(advance is None, "inspected child call is no longer pending")
                 return {"status": status["status"], "run_id": run_id}
             messages = list(self.native.transcript(child))
             require(digest(opening_snapshot(messages)) == self.digest, "child received a different snapshot")
@@ -678,15 +716,20 @@ class LaunchController:
             edit_path = self.control / f"{self.claim_key}.edit.json"
             if edit_path.exists():
                 return receipt | self.reconcile_edit(edit_path, messages, run_id, child, turn)
-            if not hold or not advance:
+            if not hold:
+                require(advance is None, "inspected child call is no longer pending")
                 return receipt
+            args = self.native.arguments(child, hold)
+            token = digest([run_id, child, turn, hold["function_call_id"], hold["function_id"], args])
+            if advance is None:
+                return receipt | {"arguments": args, "advance_token": token}
+            require(advance == token, "pending child call differs from the inspected call")
             require(
                 self.native.get(APPROVALS, self.current_key) == self.digest,
                 "only the current approval may advance a native effect",
             )
             self.check_checkout()
             self.check_card()
-            args = self.native.arguments(child, hold)
             function = hold["function_id"]
             if function == "kanban::ticket::get":
                 require(args == {"id": self.snapshot["approved_card"]}, "held card read differs")
@@ -1518,7 +1561,7 @@ def main(argv=None):
         command.add_argument("--config", type=Path, required=True)
         command.add_argument("--approval", type=Path, required=True)
         if phase == "resume":
-            command.add_argument("--advance", action="store_true", help="release one inspected held child call")
+            command.add_argument("--advance", metavar="TOKEN", help="release the call identified by resume's advance_token")
     verify_command = commands.add_parser("verify")
     verify_command.add_argument("--approval", type=Path, required=True)
     verify_command.add_argument("--source", type=Path, required=True)
