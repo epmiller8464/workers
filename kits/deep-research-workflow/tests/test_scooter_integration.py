@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -11,7 +12,10 @@ import unittest
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -25,19 +29,24 @@ from scooter import (  # noqa: E402
     PROOF_COMMANDS,
     PROOF_ENV,
     PROOF_TIMEOUT_MS,
+    PROTECTED_PROOF_PATHS,
     TERMINAL,
+    VIEW_TARGET,
     Blocked,
     LaunchController,
     LocalDraftSink,
     Native,
     StateCheckpoint,
     _artifact_digest,
+    _artifact_lock,
     _artifact_write,
     _proof_bundle,
     _proof_git,
     _proof_git_out,
     _proof_passed,
+    _proof_source_stage,
     git,
+    main,
     original_result,
     publish_local,
     require,
@@ -49,6 +58,57 @@ from scooter_core import digest  # noqa: E402
 
 class LostResponse(RuntimeError):
     pass
+
+
+class VerifierCheckoutTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.source = root / "source"
+        self.checkout = root / "verifier"
+        self.source.mkdir()
+        self.checkout.mkdir()
+        _proof_git(self.source, "init", "--quiet", "--template=")
+        _proof_git(self.source, "config", "user.name", "Fixture")
+        _proof_git(self.source, "config", "user.email", "fixture@example.invalid")
+        for relative in PROTECTED_PROOF_PATHS:
+            path = self.source / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"protected")
+        self.view = self.source / VIEW_TARGET
+        self.view.parent.mkdir(parents=True)
+        self.original = b'// fields\npub const VIEW_JSON: &str = "headRefName,baseRefName";\n'
+        self.expected = self.original.replace(b"headRefName,", b"headRefName,headRefOid,")
+        self.base = self.commit(self.original)
+        self.snapshot = {"work_files": [VIEW_TARGET], "protected_files": sorted(PROTECTED_PROOF_PATHS)}
+
+    def commit(self, content):
+        self.view.write_bytes(content)
+        _proof_git(self.source, "add", ".")
+        _proof_git(self.source, "commit", "--quiet", "-m", "fixture")
+        return _proof_git_out(self.source, "rev-parse", "HEAD")
+
+    def test_exact_change_imports_a_verifiable_ancestry_chain(self):
+        _proof_git(self.source, "commit", "--quiet", "--allow-empty", "-m", "intermediate")
+        candidate = self.commit(self.expected)
+        changed, _ = _proof_source_stage(self.source, self.checkout, self.base, candidate, self.snapshot)
+        self.assertEqual(changed, [VIEW_TARGET])
+        self.assertEqual(_proof_git_out(self.checkout, "rev-parse", "HEAD~2"), self.base)
+        self.assertEqual((self.checkout / VIEW_TARGET).read_bytes(), self.expected)
+
+    def test_unrelated_candidate_rejected_by_imported_history(self):
+        # Start a second root with the same protected files and the expected end tree.
+        _proof_git(self.source, "checkout", "--quiet", "--orphan", "unrelated")
+        candidate = self.commit(self.expected)
+        with self.assertRaisesRegex(ValueError, "does not descend"):
+            _proof_source_stage(self.source, self.checkout, self.base, candidate, self.snapshot)
+        self.assertEqual(_proof_git_out(self.checkout, "cat-file", "-t", candidate), "commit")
+
+    def test_line_ending_rewrite_is_outside_the_approved_change(self):
+        candidate = self.commit(self.expected.replace(b"\n", b"\r\n"))
+        with self.assertRaisesRegex(ValueError, "exactly the approved"):
+            _proof_source_stage(self.source, self.checkout, self.base, candidate, self.snapshot)
 
 
 class InterruptedDraftSink(LocalDraftSink):
@@ -174,6 +234,8 @@ class PublicationIntegration(unittest.TestCase):
 
     def select(self, receipt):
         return {
+            "local_remote": str(self.remote),
+            "local_drafts": str(self.drafts),
             "repo_id": self.sink.repo_id,
             "head_owner": self.sink.head_owner,
             "base_ref": "refs/heads/main",
@@ -202,6 +264,69 @@ class PublicationIntegration(unittest.TestCase):
             self.publish(self.select(blocked))
         self.assert_no_publication()
         self.assertEqual(_proof_git_out(self.publisher, "for-each-ref", "refs/scooter"), "")
+
+    def test_publication_requires_both_authorized_local_paths(self):
+        for field in ("local_remote", "local_drafts"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "authorized destination"):
+                self.publish(self.target | {field: str(self.root / "other")})
+        target = self.target.copy()
+        del target["local_remote"]
+        with self.assertRaisesRegex(ValueError, "authorized destination"):
+            self.publish(target)
+        self.assert_no_publication()
+        self.assertEqual(_proof_git_out(self.publisher, "for-each-ref", "refs/scooter"), "")
+
+    def test_cli_checks_authorized_paths_before_creating_draft_directory(self):
+        authorization = self.root / "authorization.json"
+        _artifact_write(authorization, self.target)
+        other_drafts = self.root / "other-drafts"
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = main(
+                [
+                    "publish",
+                    "--authorization",
+                    str(authorization),
+                    "--spool",
+                    str(self.spool),
+                    "--publisher",
+                    str(self.publisher),
+                    "--local-remote",
+                    str(self.remote),
+                    "--local-drafts",
+                    str(other_drafts),
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertIn("authorized destination", json.loads(output.getvalue())["reason"])
+        self.assertFalse(other_drafts.exists())
+        self.assert_no_publication()
+
+    def test_reconcile_existing_journal_with_newly_authorized_paths(self):
+        published = self.publish()
+        (journal_path,) = self.spool.glob("publication-*.json")
+        journal = json.loads(journal_path.read_bytes())
+        for key in ("local_remote", "local_drafts"):
+            del journal["binding"][key]
+        _artifact_write(journal_path, journal)
+        self.assertEqual(self.publish(reconcile=True), published)
+
+    def test_competing_draft_creations_share_the_identity_check_and_number_lock(self):
+        rendezvous = Barrier(2)
+
+        @contextmanager
+        def concurrent_lock(path):
+            rendezvous.wait(timeout=5)
+            with _artifact_lock(path):
+                yield
+
+        self.sink.push_ref(self.source, self.target)
+        with patch("scooter._artifact_lock", concurrent_lock), ThreadPoolExecutor(max_workers=2) as threads:
+            attempts = [threads.submit(self.sink.create_draft, self.target) for _ in range(2)]
+            errors = [attempt.exception(timeout=10) for attempt in attempts]
+        self.assertEqual(errors.count(None), 1)
+        self.assertEqual([str(error) for error in errors if error], ["draft already exists"])
+        self.assertEqual(self.sink.lookup_draft(self.target)["number"], 1)
 
     def test_tampered_bundle_or_receipt_blocks_before_external_effect(self):
         attempt = self.spool / self.proof["attempt_id"]
@@ -567,7 +692,7 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
         "run_id": after["run_id"],
         "approval_digest": after["approval_digest"],
     }
-    first_release = controller.resume(advance=True)
+    first_release = controller.resume(advance=after["advance_token"])
     require(first_release["resolved_call"] == held_id, "the original read did not resume")
     read = wait_until(
         lambda: next((hold for hold in [native.pending(child)] if hold and hold["function_call_id"] != held_id), None),
@@ -575,7 +700,7 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
         seconds=120,
     )
     require(read["function_id"] == "coder::read-file", "expected source read before update")
-    source_result = controller.resume(advance=True)
+    source_result = controller.resume(advance=controller.resume()["advance_token"])
     require(source_result["resolved_call"] == read["function_call_id"], "held source read not resumed")
     edit = wait_until(
         lambda: next(
@@ -587,8 +712,9 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
     )
     require(edit["function_id"] == "coder::update-file", "expected one scoped synthetic write")
     native.lost = "edit"
+    edit_token = controller.resume()["advance_token"]
     evidence["injected_lost_edit"] = assert_blocked(
-        lambda: controller.resume(advance=True),
+        lambda: controller.resume(advance=edit_token),
         "injected lost edit result",
     )
     source = controller.root / "fixture.py"
@@ -600,7 +726,7 @@ def evaluate_recovery(native, controller, revised, directory, restarts, evidence
     require(source.read_bytes() == EXPECTED_SOURCE, "unexpected synthetic child diff")
     native.hidden_edit = edit["function_call_id"]
     edits_before = native.counts.copy()
-    unknown = controller.resume(advance=True)
+    unknown = controller.resume()
     require(unknown["status"] == "edit_quarantined", "missing transcript proof did not quarantine the diff")
     same_effects(native, edits_before)
     native.hidden_edit = None
