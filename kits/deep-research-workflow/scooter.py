@@ -1518,6 +1518,8 @@ def _bike_verify(approval, approval_digest, source, candidate, spool, inputs):
             receipt["task1_output_sha256"] = output_digest
         if stage == "integrated":
             original_data = inputs["task1_receipt_bytes"]
+            if isinstance(original_data, str):
+                original_data = original_data.encode("utf-8")
             original = json.loads(original_data)
             _proof_require(
                 selected == {

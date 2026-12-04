@@ -3,6 +3,9 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,7 +19,15 @@ from bike import (  # noqa: E402
     prepare_approval,
 )
 from bike_core import EDIT_PATHS  # noqa: E402
-from scooter import Blocked, _bike_selected_integrated, _bike_suite_status, bike_hosted_destination  # noqa: E402
+from scooter import (  # noqa: E402
+    Blocked,
+    _bike_selected_integrated,
+    _bike_suite_status,
+    bike_hosted_destination,
+    main as scooter_cli,
+    write_private,
+)
+from scooter_core import digest  # noqa: E402
 
 
 class ProtectedStoreTests(unittest.TestCase):
@@ -151,6 +162,49 @@ class ScopedGitTests(unittest.TestCase):
 
 
 class BikeSuiteEvidenceTests(unittest.TestCase):
+    def test_integrated_verify_cli_uses_exact_utf8_receipt_bytes(self):
+        approval = {
+            "approval_id": "approval", "repo_id": "réservations", "baseline_sha": "a" * 40,
+            "protected_blobs": {}, "task1_case_ids": ["recovery"], "task1_recipe_sha256": "b" * 64,
+        }
+        binding = {key: approval[key] for key in ("approval_id", "repo_id")}
+        binding.update(approval_sha256=digest(approval), run_id="run")
+        commit = "c" * 40
+        receipt = {
+            "attempt_id": "d" * 32, "task1_commit": commit, "head_before": commit, "head_after": commit,
+            "binding": binding, "stage": "task1", "outcome": "verified", "parent_sha": approval["baseline_sha"],
+            "case_ids": approval["task1_case_ids"], "recipe_sha256": approval["task1_recipe_sha256"],
+            "protected_blobs": {}, "task1_output_sha256": "e" * 64,
+        }
+        original = json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
+        selected = {
+            "attempt_id": receipt["attempt_id"],
+            "task1_commit": commit,
+            "receipt_sha256": sha256(original.encode("utf-8")).hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            source.mkdir()
+            write_private(root / "approval", {"snapshot": approval, "snapshot_sha256": digest(approval)})
+            # An invalid candidate stops checkout staging immediately after the receipt gate.
+            args = [
+                "verify", "--approval", str(root / "approval"), "--inputs", str(root / "inputs"),
+                "--source", str(source), "--spool", str(root / "spool"), "--candidate", "invalid",
+            ]
+            for text, expected in [
+                (original, "invalid Bike Git pins"),
+                (original.rstrip(), "detached from the selected Task 1 receipt"),
+            ]:
+                with self.subTest(expected=expected):
+                    write_private(root / "inputs", {
+                        "stage": "integrated", "binding": binding,
+                        "selected_task1": selected, "task1_receipt_bytes": text,
+                    })
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(scooter_cli(args), 1)
+                    self.assertIn(expected, json.loads(output.getvalue())["reason"])
+
     def test_hosted_publication_requires_the_frozen_destination_and_adapter(self):
         target = {
             "repository": "example/workers", "repo_id": "1234", "head_owner": "example",

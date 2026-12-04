@@ -13,6 +13,9 @@ use crate::types::turn::{TurnFailure, TurnStatus};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct StatusRequest {
     pub session_id: String,
+    /// Include the original turn ID for this send key when it belongs to this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// Include the full runtime report and unmodified result.
     #[serde(default)]
     pub verbose: bool,
@@ -29,6 +32,8 @@ pub struct ChildRef {
 pub struct StatusReport {
     pub session_id: String,
     pub turn_id: Option<String>,
+    /// The turn accepted for the requested send key, even if the session has since advanced.
+    pub send_turn_id: Option<String>,
     pub status: TurnStatus,
     pub step: u64,
     pub turn_count: u32,
@@ -106,6 +111,7 @@ impl Serialize for StatusReport {
         let mut report = serializer.serialize_map(None)?;
         report.serialize_entry("session_id", &self.session_id)?;
         report.serialize_entry("turn_id", &self.turn_id)?;
+        serialize_optional(&mut report, "send_turn_id", &self.send_turn_id)?;
         report.serialize_entry("status", &self.status)?;
         report.serialize_entry("step", &self.step)?;
         report.serialize_entry("turn_count", &self.turn_count)?;
@@ -238,6 +244,13 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
     if record.status.is_terminal() {
         crate::session_status::spawn_project(deps, record.clone());
     }
+    let send_turn_id = match req.idempotency_key.as_deref() {
+        Some(key) => crate::state::get_idem(&deps.iii, key, cfg.session_timeout_ms)
+            .await?
+            .filter(|send| send.session_id == req.session_id)
+            .map(|send| send.turn_id),
+        None => None,
+    };
     let queued = if req.verbose {
         Some(crate::state::list_queued(&deps.iii, &req.session_id, cfg.session_timeout_ms).await?)
     } else {
@@ -281,6 +294,7 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
     Ok(Some(StatusReport {
         session_id: record.session_id.clone(),
         turn_id: Some(record.turn_id.clone()),
+        send_turn_id,
         status: record.status,
         step: record.step,
         turn_count: record.turn_count,

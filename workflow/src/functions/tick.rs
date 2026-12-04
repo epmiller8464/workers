@@ -426,6 +426,33 @@ pub(crate) enum Fired {
     SendError(String),
 }
 
+/// A status report belongs to the session's current turn. Only the send's
+/// idempotency record identifies the opening turn across a lost reply.
+fn recover_guarded_send(cp: &mut NodeCheckpoint, sid: &str, status: &Value, now: i64) -> Fired {
+    let Some(original_turn) = status["send_turn_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Fired::Waiting;
+    };
+    let Some(turn) = status["turn_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Fired::Waiting;
+    };
+    if status["session_id"] != sid {
+        return Fired::Waiting;
+    }
+    if original_turn != turn {
+        return Fired::Blocked("guarded session does not match the original Harness send".into());
+    }
+    adopt(cp, Some(turn.to_owned()), now);
+    Fired::Running
+}
+
+fn send_failure(error: iii_sdk::Error, guarded: bool) -> Fired {
+    let reason = error.to_string();
+    if guarded && !crate::timeout::is_permanent_send_error(&reason) {
+        return Fired::Waiting;
+    }
+    Fired::SendError(reason)
+}
+
 /// Send a reserved node's opening turn (`reserve` ran first). A `probe` first asks
 /// `harness::status` and adopts a session that already exists. Harness failures
 /// come back as `Fired::SendError`; only a state error is an `Err`.
@@ -509,30 +536,35 @@ pub(crate) async fn fire_node(
     state::put_session_index(&deps.iii, &sid, &record.run_id).await?;
 
     if probe || witness.is_some() {
+        let mut payload = json!({ "session_id": sid });
+        if has_witness {
+            // The opening send uses its deterministic session ID as its key.
+            payload["idempotency_key"] = json!(sid);
+        }
         let status = deps
             .iii
             .call(iii_sdk::CallRequest {
                 function_id: "harness::status".into(),
-                payload: json!({ "session_id": sid }),
+                payload,
                 action: None,
                 timeout_ms: Some(dispatch_timeout_ms),
             })
             .await;
         match status {
             Ok(resp) if !resp.is_null() => {
-                let turn_id = resp["turn_id"].as_str().filter(|id| !id.is_empty());
                 if witness.is_some() {
                     if !has_witness {
                         return Ok(Fired::Blocked(
                             "guarded session exists before dispatch".into(),
                         ));
                     }
-                    // An unknown or contradictory status cannot release another send.
-                    if resp["session_id"] != sid || turn_id.is_none() {
-                        return Ok(Fired::Waiting);
-                    }
+                    let cp = record.nodes.get_mut(node_uid).expect("reserved node");
+                    return Ok(recover_guarded_send(cp, &sid, &resp, deps.now_ms()));
                 }
-                let turn_id = turn_id.map(str::to_string);
+                let turn_id = resp["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 if let Some(cp) = record.nodes.get_mut(node_uid) {
                     adopt(cp, turn_id, deps.now_ms());
                 }
@@ -576,8 +608,7 @@ pub(crate) async fn fire_node(
         .await
     {
         Ok(resp) => resp,
-        Err(_) if def.required_checkpoint.is_some() => return Ok(Fired::Waiting),
-        Err(e) => return Ok(Fired::SendError(e.to_string())),
+        Err(error) => return Ok(send_failure(error, def.required_checkpoint.is_some())),
     };
     drop(lease);
 
@@ -931,6 +962,61 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn guarded_recovery_only_adopts_the_turn_recorded_for_the_opening_send() {
+        let sid = "wf_run_task2@r0";
+        let original = json!({"session_id": sid, "turn_id": "first", "send_turn_id": "first"});
+        let later = json!({"session_id": sid, "turn_id": "retry", "send_turn_id": "first"});
+        let mut cp = NodeCheckpoint {
+            session_id: Some(sid.to_owned()),
+            sent_at: Some(10),
+            ..Default::default()
+        };
+        assert!(matches!(
+            recover_guarded_send(&mut cp, sid, &later, 20),
+            Fired::Blocked(_)
+        ));
+        let uncorrelated = json!({"session_id": sid, "turn_id": "retry"});
+        assert!(matches!(
+            recover_guarded_send(&mut cp, sid, &uncorrelated, 20),
+            Fired::Waiting
+        ));
+        assert_eq!(cp.state, NodeState::Pending);
+        assert_eq!(cp.turn_id, None);
+
+        assert!(matches!(
+            recover_guarded_send(&mut cp, sid, &original, 20),
+            Fired::Running
+        ));
+        assert_eq!(cp.turn_id.as_deref(), Some("first"));
+        assert_eq!(cp.pending_at, Some(10));
+    }
+
+    #[test]
+    fn guarded_send_fails_on_an_explicit_refusal_and_waits_on_a_lost_reply() {
+        let refusal = iii_sdk::Error::Remote {
+            code: "HANDLER_ERROR".into(),
+            message: "harness/invalid_request: session is read-only".into(),
+            stacktrace: None,
+        };
+        let Fired::SendError(reason) = send_failure(refusal, true) else {
+            panic!("guarded send discarded a definitive rejection");
+        };
+        let mut cp = NodeCheckpoint::default();
+        crate::timeout::apply_send_failure(&mut cp, &reason, 60_000, 10);
+        assert_eq!(cp.state, NodeState::Failed);
+        assert!(
+            cp.result_error
+                .as_deref()
+                .unwrap()
+                .contains("session is read-only")
+        );
+        assert!(matches!(
+            send_failure(iii_sdk::Error::Timeout, true),
+            Fired::Waiting
+        ));
+    }
 
     // -----------------------------------------------------------------------
     // Test helpers

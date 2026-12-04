@@ -1,11 +1,14 @@
 """Exercise the GitHub REST boundary used for an exact-head draft."""
 
 import sys
+import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scooter import _artifact_dir  # noqa: E402
 from scooter_github import GitHubDraftSink  # noqa: E402
 
 
@@ -87,3 +90,19 @@ class HostedDraftTests(unittest.TestCase):
                 "head": "publish/test",
             },
         )
+
+    def test_relative_publisher_reaches_the_authorized_push(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(Path(tmp).resolve()):
+            publisher = Path("publisher.git")
+            publisher.mkdir(mode=0o700)
+            target = self.target | {"candidate_sha": "b" * 40}
+            sink = GitHubDraftSink(target, publisher)
+            with patch.object(sink, "git") as git:
+                sink.push_ref(_artifact_dir(publisher), target)
+                git.assert_called_once_with(
+                    "push", "--no-follow-tags", f"--force-with-lease={sink.head_ref}:",
+                    sink.remote, f"{target['candidate_sha']}:{sink.head_ref}",
+                )
+                with self.assertRaisesRegex(ValueError, "publisher or publication branch changed"):
+                    sink.push_ref(Path("other.git").absolute(), target)
+                self.assertEqual(git.call_count, 1)

@@ -207,6 +207,7 @@ async fn harness_status_on_a_running_agent_child_never_flips_it() {
             &stack.deps,
             StatusRequest {
                 session_id: CLAUDE_CHILD.into(),
+                idempotency_key: None,
                 verbose: false,
             },
         )

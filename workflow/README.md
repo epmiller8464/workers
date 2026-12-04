@@ -184,9 +184,12 @@ attempt.
 Before Task 2's first send, Workflow rechecks the selected receipt and observes its
 clean detached checkout while holding a shared lease. It records the dispatch
 witness before the native call, then keeps the lease through the send. During
-recovery it reads the same receipt and witnesses the original Harness session.
+recovery it reads the same receipt and asks `harness::status` for the original
+send's turn ID using its idempotency key. Recovery requires a Harness that
+returns `send_turn_id`. A later turn in the same session fails the checkpoint.
 If a witnessed send has an ambiguous status, the run waits and issues no second
-send. A matching already accepted turn can be adopted after it has begun its
+send. An explicit `harness/invalid_request` fails the node immediately.
+A matching already accepted turn can be adopted after it has begun its
 authorized edit.
 
 The operator owns the proof store. It writes private immutable approval, claim,

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
 from urllib.parse import quote, urlencode
 
 
@@ -41,7 +42,7 @@ class GitHubDraftSink:
             raise ValueError("invalid GitHub ruleset ID")
         if not all(isinstance(target[k], str) and target[k].strip() for k in ("title", "body")):
             raise ValueError("authorized draft title and body are required")
-        self.publisher = publisher
+        self.publisher = Path(publisher).absolute()
         self.api = f"repos/{self.repository}"
         self.remote = f"https://github.com/{self.repository}.git"
         self.drafts = f"https://api.github.com/{self.api}/pulls"

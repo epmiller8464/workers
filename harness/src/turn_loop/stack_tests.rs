@@ -1937,6 +1937,7 @@ async fn redeliver_finished(
             let result = step_one(deps.clone()).await;
             let req = crate::functions::status::StatusRequest {
                 session_id: "s".into(),
+                idempotency_key: None,
                 verbose: false,
             };
             let report = crate::functions::status::handle(&deps, req)
@@ -1979,6 +1980,7 @@ async fn finalize_with_a_queued_wake(
             finalize_t1_with_a_queued_wake(&deps, failed).await;
             let req = crate::functions::status::StatusRequest {
                 session_id: "s".into(),
+                idempotency_key: None,
                 verbose: false,
             };
             crate::functions::status::handle(&deps, req)
@@ -2054,6 +2056,7 @@ async fn status_expects_a_wake_on_a_finished_turn_that_continues() {
                     .unwrap();
                 let req = crate::functions::status::StatusRequest {
                     session_id: "s".into(),
+                    idempotency_key: None,
                     verbose: false,
                 };
                 let report = crate::functions::status::handle(&deps, req).await.unwrap();
