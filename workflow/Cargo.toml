@@ -39,6 +39,8 @@ jsonschema = { version = "0.18", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.28"
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "test-util"] }

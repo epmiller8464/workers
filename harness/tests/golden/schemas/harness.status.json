@@ -3,6 +3,13 @@
   "request_schema": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "properties": {
+      "idempotency_key": {
+        "description": "Include the original turn ID for this send key when it belongs to this session.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "session_id": {
         "type": "string"
       },
@@ -1088,6 +1095,13 @@
           },
           "result": true,
           "result_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "send_turn_id": {
+            "description": "The turn accepted for the requested send key, even if the session has since advanced.",
             "type": [
               "string",
               "null"

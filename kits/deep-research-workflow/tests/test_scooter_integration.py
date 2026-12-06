@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -49,6 +49,7 @@ from scooter import (  # noqa: E402
     main,
     original_result,
     publish_local,
+    publish_verified,
     require,
     text_of,
     wait_until,
@@ -310,6 +311,17 @@ class PublicationIntegration(unittest.TestCase):
             del journal["binding"][key]
         _artifact_write(journal_path, journal)
         self.assertEqual(self.publish(reconcile=True), published)
+
+    def test_reconcile_hosted_journal_without_local_paths(self):
+        target = {k: v for k, v in self.target.items() if k not in ("local_remote", "local_drafts")}
+        # Use the fixture's Git and draft operations behind a hosted destination.
+        sink = Mock(wraps=self.sink, repo_id=target["repo_id"], head_owner=target["head_owner"],
+                    remote="https://github.com/example/workers.git",
+                    drafts="https://api.github.com/repos/example/workers/pulls")
+        published = publish_verified(target, self.spool, self.publisher, sink)
+        self.assertEqual(publish_verified(target, self.spool, self.publisher, sink, reconcile=True), published)
+        sink.push_ref.assert_called_once()
+        sink.create_draft.assert_called_once()
 
     def test_competing_draft_creations_share_the_identity_check_and_number_lock(self):
         rendezvous = Barrier(2)

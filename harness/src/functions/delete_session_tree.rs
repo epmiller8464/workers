@@ -717,6 +717,7 @@ async fn cleanup(deps: &Deps, id: &str) -> Result<(), HarnessError> {
     for row in state::list_queued(&deps.iii, id, timeout).await? {
         state::delete_queued(&deps.iii, id, &row.id, timeout).await?;
     }
+    state::state_delete(&deps.iii, state::OPENING_SEND_SCOPE, id, timeout).await?;
     crate::hooks::recall::purge(deps, id).await;
     crate::filesystem_grants::purge(&deps.iii, id, timeout).await?;
     crate::budget::purge(deps, id, timeout).await?;

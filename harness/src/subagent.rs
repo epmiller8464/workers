@@ -800,6 +800,7 @@ async fn seed_child(
     .await?;
 
     let lineage = TurnLineage {
+        opening_send_key: None,
         depth,
         dispatch_only_functions: dispatch_only,
         parent: parent.cloned(),
@@ -1202,6 +1203,7 @@ mod tests {
         TurnRecord {
             turn_id: "t_parent".into(),
             session_id: "s_parent".into(),
+            opening_turn_id: None,
             recall_context: None,
             recall_sent: false,
             status: TurnStatus::AwaitingFunctions,
@@ -1751,20 +1753,26 @@ mod tests {
         }
     }
 
-    /// A model-chosen root can hold ~2000 missing components under PATH_MAX:
-    /// resolving it must not take a stack frame per component.
+    /// Resolving a deep, valid path must not take a stack frame per component.
     #[test]
     fn a_deep_missing_root_resolves_in_constant_stack() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
-        let deep = base.join("a/".repeat(1500));
+        let mut expected = base.join("a/".repeat(1500));
+        // The maximum pathname is shorter on macOS than on Linux.
+        while std::fs::symlink_metadata(&expected)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::InvalidFilename)
+        {
+            assert!(expected.pop());
+        }
+        let deep = expected.clone();
         let resolved = std::thread::Builder::new()
             .stack_size(128 * 1024)
             .spawn(move || resolve_confined(&deep))
             .unwrap()
             .join()
             .unwrap();
-        assert_eq!(resolved, Some(base.join("a/".repeat(1500))));
+        assert_eq!(resolved, Some(expected));
     }
 
     #[test]

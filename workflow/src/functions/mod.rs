@@ -45,11 +45,13 @@ impl Deps {
 /// Best-effort `harness::stop` of a node's session tree, then disposal of the tree's
 /// observers: a stopped session parked on a wake still wakes on a delivery, while
 /// disposing its last wake after the stop ends it as cancelled with no new turn.
-/// Errors are only logged and never retried here. Only live checkpoints get a second
-/// pass, from `cascade_stop_running` in the finalizing tick after `workflow::stop`. A
-/// replaced (refire) or failed-out session whose stop or disposal fails keeps its
-/// observers, so it can still wake unless they expire.
-pub(crate) async fn harness_stop_session(deps: &Deps, session_id: &str, dispatch_timeout_ms: u64) {
+/// Returns whether Harness acknowledged the initial stop. Observer disposal runs
+/// in the background after that acknowledgement.
+pub(crate) async fn harness_stop_session(
+    deps: &Deps,
+    session_id: &str,
+    dispatch_timeout_ms: u64,
+) -> bool {
     let iii = deps.iii.clone();
     let call = move |function_id: &'static str, payload: serde_json::Value| {
         let iii = iii.clone();
@@ -64,11 +66,12 @@ pub(crate) async fn harness_stop_session(deps: &Deps, session_id: &str, dispatch
         }
     };
     let Some(sessions) = stop_tree(session_id, &call).await else {
-        return;
+        return false;
     };
     let root = session_id.to_string();
     // Best-effort and off the run lock: the disposal is lost if the worker exits mid-task.
     tokio::spawn(async move { dispose_tree(&root, sessions, &call).await });
+    true
 }
 
 /// Read the session tree, then `harness::stop` it. The sessions to dispose, or `None`

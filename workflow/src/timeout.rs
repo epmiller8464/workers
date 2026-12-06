@@ -185,6 +185,7 @@ mod tests {
             },
             default_functions: None,
             max_concurrency: None,
+            required_checkpoint: None,
         };
         assert_eq!(node_limits(&def, "plan", 30_000, 1), (30_000, 1));
         assert_eq!(node_limits(&def, "read#3", 30_000, 1), (120_000, 0));

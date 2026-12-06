@@ -11,6 +11,9 @@ struct Data {
     messages: BTreeMap<String, Vec<Value>>,
     calls: Vec<(String, Value)>,
     fail_appends: usize,
+    fail_turn_write: bool,
+    fail_idem_write: bool,
+    state_at_enqueue: Option<BTreeMap<(String, String), Value>>,
     gone: bool,
     delete_on_append: bool,
     metadata: Value,
@@ -25,6 +28,9 @@ impl Data {
     fn rpc(&mut self, function: &str, p: &Value, action: &Value) -> Result<Value, String> {
         self.calls.push((function.into(), p.clone()));
         if action["type"] == "enqueue" {
+            if self.fail_idem_write && function == crate::functions::TURN_ID {
+                self.state_at_enqueue = Some(self.state.clone());
+            }
             return Ok(json!({"message_receipt_id":"inert"}));
         }
         let scope = p["scope"].as_str().unwrap_or_default();
@@ -33,6 +39,9 @@ impl Data {
         match function {
             "state::get" | "harness::state::get" => Ok(self.get(scope, key)),
             "state::set" => {
+                if scope == crate::state::TURN_SCOPE && self.fail_turn_write {
+                    return Err("injected turn write failure".into());
+                }
                 if scope == SCOPE {
                     return Err("public receipt write denied".into());
                 }
@@ -52,6 +61,9 @@ impl Data {
                     .collect::<Vec<_>>()
             )),
             "harness::state::compare-and-set" => {
+                if scope == crate::state::IDEM_SCOPE && self.fail_idem_write {
+                    return Err("injected idempotency write failure".into());
+                }
                 let old = self.get(scope, key);
                 let swapped = old == p["expected"];
                 if swapped {
@@ -221,6 +233,120 @@ impl Stack {
 }
 fn request(session: &str, text: &str, key: Option<&str>, prior: Option<&str>) -> SendRequest {
     serde_json::from_value(json!({"session_id":session,"message":text,"idempotency_key":key,"options":{"continuation_entry_id":prior}})).unwrap()
+}
+
+fn opening_request(session: &str, key: Option<&str>) -> SendRequest {
+    serde_json::from_value(
+        json!({"session_id":session,"message":"Start this task","model":"fixture",
+        "idempotency_key":key,"options":{"system_prompt":"Fixture","thinking_level":"low"}}),
+    )
+    .unwrap()
+}
+
+async fn keyed_status(
+    stack: &Stack,
+    session: &str,
+    key: &str,
+) -> crate::functions::status::StatusReport {
+    crate::functions::status::handle(
+        &stack.deps,
+        crate::functions::status::StatusRequest {
+            session_id: session.into(),
+            idempotency_key: Some(key.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn opening_send_is_recoverable_when_the_post_delivery_index_write_is_lost() {
+    let stack = Stack::new().await;
+    let sid = "guarded-session";
+    let key = "opening/send";
+    stack.data.lock().unwrap().fail_idem_write = true;
+    let first = handle(&stack.deps, opening_request(sid, Some(key)))
+        .await
+        .unwrap();
+    assert!(
+        stack
+            .data
+            .lock()
+            .unwrap()
+            .get(crate::state::IDEM_SCOPE, key)
+            .is_null()
+    );
+    // Restart from the exact state visible when the first step became runnable.
+    let recovered = Stack::new().await;
+    {
+        let mut original = stack.data.lock().unwrap();
+        let mut data = recovered.data.lock().unwrap();
+        data.state = original
+            .state_at_enqueue
+            .take()
+            .expect("opening turn was enqueued");
+        data.messages = original.messages.clone();
+    }
+    drop(stack);
+    let stack = recovered;
+    let status = keyed_status(&stack, sid, key).await;
+    assert_eq!(status.send_turn_id.as_deref(), Some(first.turn_id.as_str()));
+    assert_eq!(status.turn_id, status.send_turn_id);
+    assert!(
+        keyed_status(&stack, sid, "opening_send")
+            .await
+            .send_turn_id
+            .is_none()
+    );
+
+    // Finish the original turn and let an ordinary send create the next one.
+    let mut turn = crate::state::get_turn(&stack.deps.iii, sid, 1000)
+        .await
+        .unwrap()
+        .unwrap();
+    turn.status = TurnStatus::Completed;
+    crate::state::put_turn(&stack.deps.iii, &turn, 1000)
+        .await
+        .unwrap();
+    let later = handle(&stack.deps, request(sid, "Continue", None, None))
+        .await
+        .unwrap();
+    let status = keyed_status(&stack, sid, key).await;
+    assert_ne!(later.turn_id, first.turn_id);
+    assert_eq!(status.turn_id, Some(later.turn_id));
+    assert_eq!(status.send_turn_id.as_ref(), Some(&first.turn_id));
+}
+
+#[tokio::test]
+async fn an_opening_send_that_never_committed_cannot_claim_an_unrelated_turn() {
+    let stack = Stack::new().await;
+    let sid = "interrupted-session";
+    stack.data.lock().unwrap().fail_turn_write = true;
+    let error = handle(&stack.deps, opening_request(sid, Some("interrupted")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected turn write failure"),
+        "{error}"
+    );
+    assert!(
+        crate::state::get_turn_unhydrated(&stack.deps.iii, sid, 1000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    stack.data.lock().unwrap().fail_turn_write = false;
+    handle(&stack.deps, opening_request(sid, None))
+        .await
+        .unwrap();
+    assert!(
+        keyed_status(&stack, sid, "interrupted")
+            .await
+            .send_turn_id
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
