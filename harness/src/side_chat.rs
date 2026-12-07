@@ -1116,6 +1116,7 @@ pub async fn summarize(
             model: None,
             provider: None,
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(SendOptions {
                 metadata: Some(json!({ SUMMARY_TURN_KEY: true })),

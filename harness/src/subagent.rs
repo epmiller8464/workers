@@ -801,6 +801,7 @@ async fn seed_child(
 
     let lineage = TurnLineage {
         opening_send_key: None,
+        opening_only: false,
         depth,
         dispatch_only_functions: dispatch_only,
         parent: parent.cloned(),

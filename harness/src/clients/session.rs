@@ -776,6 +776,25 @@ impl SessionClient {
         Ok(out)
     }
 
+    /// Check for any active-path entry without reading an existing transcript.
+    pub(crate) async fn transcript_is_empty(&self, session_id: &str) -> Result<bool, HarnessError> {
+        let response = self
+            .call(
+                "session::messages",
+                json!({"session_id": session_id, "include_custom": true, "limit": 1}),
+            )
+            .await?;
+        let messages = response
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                HarnessError::Dependency(format!(
+                    "session::messages returned no messages array for {session_id}"
+                ))
+            })?;
+        Ok(messages.is_empty() && response.get("next_cursor").is_none_or(Value::is_null))
+    }
+
     /// Strict evidence reader for evaluation metrics. Unlike [`Self::messages`],
     /// malformed entries fail the read instead of being skipped.
     pub async fn messages_strict(

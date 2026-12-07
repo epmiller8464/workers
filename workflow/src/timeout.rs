@@ -31,15 +31,14 @@ pub fn timeout_action(
     max_retries: u32,
     now: i64,
 ) -> TimeoutAction {
-    if cp.state != NodeState::Running {
+    if cp.state != NodeState::Running || cp.guarded_stop_pending {
         return TimeoutAction::StillWaiting;
     }
     let pending_at = cp.pending_at.unwrap_or(now);
     // Clamp to 0 before the unsigned cast: a backward wall-clock/NTP step can make
     // `now < pending_at`, and a negative i64 cast straight to u64 wraps to ~1.8e19,
     // which reads as instantly expired. Matches the `.max(0)` clamp in reconcile/sweep.
-    let expired = now.saturating_sub(pending_at).max(0) as u64 >= timeout_ms;
-    if !expired {
+    if !deadline_reached(pending_at, timeout_ms, now) {
         return TimeoutAction::StillWaiting;
     }
     // An accepted result is the node's result: never refire or fail the node over it.
@@ -53,6 +52,10 @@ pub fn timeout_action(
     } else {
         TimeoutAction::FailOut
     }
+}
+
+pub(crate) fn deadline_reached(since: i64, timeout_ms: u64, now: i64) -> bool {
+    now.saturating_sub(since).max(0) as u64 >= timeout_ms
 }
 
 /// Sweep refire: the node goes back to Pending with the next attempt and keeps
@@ -75,8 +78,7 @@ pub fn is_permanent_send_error(err: &str) -> bool {
 pub fn apply_send_failure(cp: &mut NodeCheckpoint, err: &str, timeout_ms: u64, now: i64) {
     let first = *cp.send_failed_at.get_or_insert(now);
     cp.result_error = Some(format!("send failed: {err}"));
-    let expired = now.saturating_sub(first).max(0) as u64 >= timeout_ms;
-    if is_permanent_send_error(err) || expired {
+    if is_permanent_send_error(err) || deadline_reached(first, timeout_ms, now) {
         cp.state = NodeState::Failed;
     }
 }

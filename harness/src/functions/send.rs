@@ -158,6 +158,9 @@ pub struct SendRequest {
     /// turn_id}` and appends nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Require this send to start the session's first turn without steering or queueing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opening_only: bool,
     /// Applied when this send creates/ensures the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInit>,
@@ -232,6 +235,9 @@ pub struct SendResponse {
     pub session_id: String,
     pub turn_id: String,
     pub accepted: bool,
+    /// True when an opening-only send started the first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened: Option<bool>,
     /// True when folded into an in-flight turn (steering).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged: Option<bool>,
@@ -336,14 +342,21 @@ async fn handle_with_delivery_lock(
         ));
     }
     if let Some(command) = compact_command(&req.message) {
+        if req.opening_only {
+            return Err(HarnessError::InvalidRequest(
+                "opening_only cannot be used with /compact".into(),
+            ));
+        }
         return start_compaction(deps, req, command).await;
     }
+    let opening_only = req.opening_only;
     let out =
         start_with_delivery_lock(deps, req, caller_holds_target_session_lock, channel).await?;
     Ok(SendResponse {
         session_id: out.session_id,
         turn_id: out.turn_id,
         accepted: true,
+        opened: opening_only.then_some(true),
         merged: out.merged.then_some(true),
         queued: out.queued.then_some(true),
         deduplicated: out.deduplicated.then_some(true),
@@ -388,6 +401,7 @@ async fn start_compaction(
             session_id: existing.session_id,
             turn_id: existing.turn_id,
             accepted: true,
+            opened: None,
             merged: None,
             queued: None,
             deduplicated: Some(true),
@@ -437,6 +451,7 @@ async fn start_compaction(
         session_id,
         turn_id,
         accepted: true,
+        opened: None,
         merged: None,
         queued: None,
         deduplicated: None,
@@ -459,6 +474,20 @@ async fn start_with_delivery_lock(
     caller_holds_target_session_lock: bool,
     channel: DeliveryChannel,
 ) -> Result<StartOutcome, HarnessError> {
+    if req.opening_only
+        && (req
+            .session_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+            || req
+                .idempotency_key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty()))
+    {
+        return Err(HarnessError::InvalidRequest(
+            "opening_only requires a session_id and an idempotency_key".into(),
+        ));
+    }
     if let Some(id) = req.session_id.as_deref() {
         super::delete_session_tree::ensure_live(deps, id).await?;
     }
@@ -518,6 +547,16 @@ async fn start_with_delivery_lock(
         Some(sid) => crate::state::get_turn(&deps.iii, sid, cfg.session_timeout_ms).await?,
         None => None,
     };
+    if req.opening_only {
+        if prev.is_some() {
+            return Err(opening_session_started());
+        }
+        if idempotent.is_some() {
+            return Err(HarnessError::InvalidRequest(
+                "opening_only requires an unused idempotency_key".into(),
+            ));
+        }
+    }
     if let Some(outcome) = resolve_send_gate(
         idempotent,
         req.session_id.as_deref(),
@@ -844,6 +883,7 @@ async fn start_with_delivery_lock(
                 origin: None,
                 lineage: &TurnLineage {
                     opening_send_key: req.idempotency_key.clone(),
+                    opening_only: req.opening_only,
                     ..Default::default()
                 },
                 caller_holds_session_lock: caller_holds_target_session_lock,
@@ -1244,6 +1284,7 @@ fn latest_seed_record<'a>(
 pub(crate) struct TurnLineage {
     /// Candidate opening key from harness::send. Only the first seed consumes it.
     pub opening_send_key: Option<String>,
+    pub opening_only: bool,
     pub depth: u32,
     pub parent: Option<ParentLink>,
     pub display_parent_session_id: Option<String>,
@@ -1275,6 +1316,7 @@ impl TurnLineage {
     pub(crate) fn continuing(record: &TurnRecord) -> Self {
         Self {
             opening_send_key: None,
+            opening_only: false,
             depth: record.depth,
             parent: record.parent.clone(),
             display_parent_session_id: record.display_parent_session_id.clone(),
@@ -1355,6 +1397,10 @@ async fn record_recall_delivery(
     Ok(())
 }
 
+fn opening_session_started() -> HarnessError {
+    HarnessError::InvalidRequest("opening_only session already has a turn".into())
+}
+
 /// The shared delivery tail of every turn-seeding path: park the message when a
 /// step is streaming, else append it and CAS-seed the turn (or merge into the
 /// running one). `start`, `inject` and the sub-agent spawn all end here, so
@@ -1369,14 +1415,17 @@ pub(crate) async fn deliver(
     d: Delivery<'_>,
 ) -> Result<(StartOutcome, String), HarnessError> {
     super::delete_session_tree::ensure_live(deps, session_id).await?;
-    if d.skills_explicit {
-        let active = crate::state::get_turn(&deps.iii, session_id, cfg.session_timeout_ms)
-            .await?
-            .is_some_and(|record| !record.status.is_terminal());
-        validate_active_skill_request(active, true)?;
-    }
-    if let Some((outcome, row_entry)) = try_enqueue(deps, cfg, session_id, &options, &d).await? {
-        return Ok((outcome, row_entry));
+    if !d.lineage.opening_only {
+        if d.skills_explicit {
+            let active = crate::state::get_turn(&deps.iii, session_id, cfg.session_timeout_ms)
+                .await?
+                .is_some_and(|record| !record.status.is_terminal());
+            validate_active_skill_request(active, true)?;
+        }
+        if let Some((outcome, row_entry)) = try_enqueue(deps, cfg, session_id, &options, &d).await?
+        {
+            return Ok((outcome, row_entry));
+        }
     }
     // Only the queue path mints e_q_ IDs. A direct append uses the session
     // manager's e_ format; caller-supplied IDs (including e_idem_) stay exact.
@@ -1389,8 +1438,10 @@ pub(crate) async fn deliver(
         entry_id: Some(&entry_id),
         ..d
     };
-    record_recall_delivery(deps, session_id, &d).await?;
-    if d.skills_explicit {
+    if !d.lineage.opening_only {
+        record_recall_delivery(deps, session_id, &d).await?;
+    }
+    if d.skills_explicit || d.lineage.opening_only {
         return with_delivery_guard(
             &deps.locks,
             session_id,
@@ -1402,6 +1453,20 @@ pub(crate) async fn deliver(
                 let previous =
                     crate::state::get_turn(&deps.iii, session_id, cfg.session_timeout_ms).await?;
                 let session = deps.session().await;
+                if d.lineage.opening_only {
+                    // The session lock covers both the admission check and the first seed.
+                    if previous.is_some() {
+                        return Err(opening_session_started());
+                    }
+                    // An ordinary delivery can append under the topology lock before
+                    // acquiring the session lock to seed its first turn.
+                    if !session.transcript_is_empty(session_id).await? {
+                        return Err(HarnessError::InvalidRequest(
+                            "opening_only session already has transcript entries".into(),
+                        ));
+                    }
+                    record_recall_delivery(deps, session_id, &d).await?;
+                }
                 let appended =
                     append_explicit_after_terminal_rebase(&mut options, previous.as_ref(), || {
                         session.append(session_id, d.message, d.entry_id, None, d.origin)
@@ -1624,6 +1689,7 @@ pub(crate) async fn next_turn_options(
         model: None,
         provider: None,
         idempotency_key: None,
+        opening_only: false,
         session: None,
         options: None,
     };
@@ -2168,6 +2234,7 @@ pub(crate) async fn seed_new(
             session_id,
             key,
             &turn_id,
+            lineage.opening_only,
             cfg.session_timeout_ms,
         )
         .await?;
@@ -2849,6 +2916,7 @@ mod tests {
             model: Some("claude-sonnet-4".into()),
             provider: Some("anthropic".into()),
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(SendOptions::default()),
         };
@@ -2874,6 +2942,7 @@ mod tests {
             model: Some("m".into()),
             provider: Some("anthropic".into()),
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(SendOptions {
                 system_prompt: Some("custom".into()),
@@ -3566,6 +3635,7 @@ mod tests {
             model: Some("m".into()),
             provider: None,
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(SendOptions {
                 functions: Some(FunctionPolicy {
@@ -3593,6 +3663,7 @@ mod tests {
             model: Some("claude-code/claude-opus-4-8".into()),
             provider: Some("claude-code".into()),
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(SendOptions {
                 provider_options: Some(serde_json::from_value(provider_options).unwrap()),
@@ -3638,6 +3709,7 @@ mod tests {
             model: Some("m".into()),
             provider: Some("anthropic".into()),
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(SendOptions {
                 system_prompt: Some("Speak only in haiku.".into()),
@@ -3667,6 +3739,7 @@ mod tests {
                 model: Some("m".into()),
                 provider: None,
                 idempotency_key: None,
+                opening_only: false,
                 session: None,
                 options: None,
             },
@@ -3818,6 +3891,7 @@ mod tests {
             model: None,
             provider: None,
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: Some(options),
         }
@@ -3910,6 +3984,7 @@ mod tests {
             model: None,
             provider: Some("anthropic".into()),
             idempotency_key: None,
+            opening_only: false,
             session: None,
             options: None,
         }

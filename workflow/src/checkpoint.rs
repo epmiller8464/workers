@@ -145,7 +145,6 @@ pub struct GitObservation {
 
 pub struct CheckpointObservation<'a> {
     pub task1_output_sha256: &'a str,
-    pub expired: bool,
     // A reconciled accepted send may already have changed the checkout.
     pub checkout: Option<&'a GitObservation>,
 }
@@ -169,9 +168,6 @@ pub fn check_checkpoint(
     observed: &CheckpointObservation<'_>,
     selected: Option<&VerifiedSelection>,
 ) -> CheckpointDecision {
-    if observed.expired {
-        return CheckpointDecision::Failed("required checkpoint timed out".into());
-    }
     let Some(selection) = selected else {
         return CheckpointDecision::Wait;
     };
@@ -806,6 +802,20 @@ pub(crate) enum ReceiptCheck {
     Verified(ReceiptReference, File),
 }
 
+fn lock_receipt(lease: &File, expired: impl FnOnce() -> bool) -> Result<bool, String> {
+    let lock = lease.try_lock_shared();
+    // The operator selects receipts under an exclusive lock. Observe the clock
+    // after taking the shared lock so the selection can't cross the deadline.
+    if expired() {
+        return Err("required checkpoint timed out".into());
+    }
+    match lock {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(e) => Err(format!("required checkpoint lease unavailable: {e}")),
+    }
+}
+
 impl BoundRun {
     #[cfg(test)]
     pub(crate) fn for_dispatch_test(run: &WorkflowRunRecord, uid: &str) -> Self {
@@ -850,7 +860,7 @@ impl BoundRun {
         &self,
         run: &WorkflowRunRecord,
         source: &Value,
-        expired: bool,
+        expired: impl FnOnce() -> bool,
         check_checkout: bool,
     ) -> Result<ReceiptCheck, String> {
         let source = source
@@ -874,10 +884,8 @@ impl BoundRun {
             );
         }
         let lease = self.approval.open_lease(self.root)?;
-        match lease.try_lock_shared() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) if !expired => return Ok(ReceiptCheck::Busy),
-            Err(e) => return Err(format!("required checkpoint lease unavailable: {e}")),
+        if !lock_receipt(&lease, expired)? {
+            return Ok(ReceiptCheck::Busy);
         }
         let run_dir = self.root.join("runs").join(&self.binding.run_id);
         let selection = match read_record::<SelectedAttempt>(&run_dir.join("selected-task1.json"))?
@@ -910,7 +918,6 @@ impl BoundRun {
         };
         let observed = CheckpointObservation {
             task1_output_sha256: &sha256(source.as_bytes())?,
-            expired,
             checkout: checkout.as_ref(),
         };
         match check_checkpoint(&expected, &observed, selection.as_ref()) {
@@ -1040,9 +1047,8 @@ pub(crate) mod tests {
             case_ids: &cases,
             protected_blobs: &checkout.protected_blobs,
         };
-        let mut observed = CheckpointObservation {
+        let observed = CheckpointObservation {
             task1_output_sha256: &"c".repeat(64),
-            expired: false,
             checkout: Some(&checkout),
         };
         assert_eq!(
@@ -1050,18 +1056,37 @@ pub(crate) mod tests {
             CheckpointDecision::Wait
         );
         assert_eq!(
-            check_checkpoint(&expected, &observed, Some(&selected(receipt.clone()))),
+            check_checkpoint(&expected, &observed, Some(&selected(receipt))),
             CheckpointDecision::Verified(ReceiptReference {
                 attempt_id: "b".repeat(32),
                 receipt_sha256: "e".repeat(64),
                 task1_commit: checkout.commit.clone(),
             }),
         );
-        observed.expired = true;
-        assert!(matches!(
-            check_checkpoint(&expected, &observed, Some(&selected(receipt))),
-            CheckpointDecision::Failed(_)
+    }
+
+    #[test]
+    fn receipt_deadline_is_observed_under_the_shared_lease() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let reader = file.reopen().unwrap();
+        let writer = file.reopen().unwrap();
+        let start = 1_000;
+        let timeout_ms = 120_000;
+        let deadline = start + timeout_ms as i64;
+        assert!(!crate::timeout::deadline_reached(
+            start,
+            timeout_ms,
+            deadline - 1
         ));
+
+        let result = lock_receipt(&reader, || {
+            assert!(matches!(
+                writer.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            crate::timeout::deadline_reached(start, timeout_ms, deadline)
+        });
+        assert_eq!(result, Err("required checkpoint timed out".into()));
     }
 
     #[test]
@@ -1078,7 +1103,6 @@ pub(crate) mod tests {
         };
         let observed = CheckpointObservation {
             task1_output_sha256: &"c".repeat(64),
-            expired: false,
             checkout: Some(&checkout),
         };
         for (path, value) in [
@@ -1116,7 +1140,6 @@ pub(crate) mod tests {
         checkout.clean_detached = false;
         let observed = CheckpointObservation {
             task1_output_sha256: &"c".repeat(64),
-            expired: false,
             checkout: Some(&checkout),
         };
         assert!(matches!(

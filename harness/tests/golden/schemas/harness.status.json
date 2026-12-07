@@ -1038,6 +1038,13 @@
             "default": null,
             "description": "Why a `failed` turn failed: `code`, and `retryable` when the failure is temporary, so a later send into this session may succeed. Present in the lean report too, only on a failed turn; its `details` (a usage limit's window, reset and account) are verbose only."
           },
+          "guarded_send_turn_id": {
+            "description": "The first turn accepted by an opening-only send for the requested key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_transient_resumes": {
             "format": "uint32",
             "minimum": 0.0,

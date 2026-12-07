@@ -439,6 +439,7 @@ impl Stack {
                 model: Some("claude-x".into()),
                 provider: Some("anthropic".into()),
                 idempotency_key: Some(key.into()),
+                opening_only: false,
                 session: None,
                 options: None,
             },

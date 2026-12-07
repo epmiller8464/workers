@@ -185,15 +185,19 @@ Before Task 2's first send, Workflow rechecks the selected receipt and observes 
 clean detached checkout while holding a shared lease. It records the dispatch
 witness before the native call, then keeps the lease through the send. During
 recovery it reads the same receipt and asks `harness::status` for the original
-send's turn ID using its idempotency key. Recovery requires a Harness that
-returns `send_turn_id`. Harness prepares the opening key in private State and
+send's turn ID using its idempotency key. Deploy compatible Workflow and Harness
+workers together. Workflow requests an opening-only send and recovers it using
+`guarded_send_turn_id`. Harness prepares the opening key in private State and
 records the matching turn ID with the first turn before enqueueing it. It carries
 that ID through later turns, so a lost acknowledgement is recoverable even if the
 usual deduplication write fails. A later turn in the same owned session fails
 the checkpoint after Harness acknowledges the stop. Workflow saves the pending
-stop before calling Harness and retries it after a failure or restart.
-If a witnessed send has an ambiguous status, the run waits and issues no second
-send. An explicit `harness/invalid_request` fails the node immediately.
+stop before calling Harness and retries it after a failure or restart, including
+when reconciliation detects the later turn after a successful send.
+If a witnessed send stays ambiguous through the node deadline, Workflow fails the
+node and keeps the one-send guarantee. An explicit `harness/invalid_request` fails
+the node immediately. Workflow checks the proof deadline under the shared lease
+so a receipt selected after that deadline cannot release Task 2.
 A matching already accepted turn can be adopted after it has begun its
 authorized edit.
 

@@ -316,6 +316,10 @@
           "null"
         ]
       },
+      "opening_only": {
+        "description": "Require this send to start the session's first turn without steering or queueing.",
+        "type": "boolean"
+      },
       "options": {
         "anyOf": [
           {
@@ -445,6 +449,13 @@
       },
       "merged": {
         "description": "True when folded into an in-flight turn (steering).",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "opened": {
+        "description": "True when an opening-only send started the first turn.",
         "type": [
           "boolean",
           "null"

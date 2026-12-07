@@ -1147,6 +1147,7 @@ async fn real_harness_approval_checkpoint() {
             .unwrap();
         assert_eq!(sent["options"]["metadata"]["fs_scope"]["root"], CONSUMER);
         assert_eq!(sent["idempotency_key"], task2_id);
+        assert_eq!(sent["opening_only"], true);
     }
     let accepted = harness_status(&client, &task2_id).await;
     assert_eq!(accepted["status"], "running");

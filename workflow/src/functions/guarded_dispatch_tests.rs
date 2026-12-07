@@ -8,6 +8,7 @@ use tokio_tungstenite::tungstenite::Message;
 #[derive(Default)]
 struct Bus {
     status: Value,
+    send_reply: Value,
     send_error: String,
     drop_send_reply: bool,
     reject_next_stop: bool,
@@ -32,11 +33,15 @@ impl Bus {
                     && let Some(report) = status.as_object_mut()
                 {
                     report.remove("send_turn_id");
+                    report.remove("guarded_send_turn_id");
                 }
                 return Ok(status);
             }
             "harness::send" => {
                 self.sends.push(data.clone());
+                if self.send_error.is_empty() {
+                    return Ok(self.send_reply.clone());
+                }
                 return Err(self.send_error.clone());
             }
             "harness::stop" => {
@@ -156,15 +161,21 @@ impl Dispatch {
         let cp = self.dispatch().await;
         assert_eq!(cp.state, NodeState::Pending);
         assert!(cp.dispatch_witness.is_some());
-        assert_eq!(
-            self.bus.lock().unwrap().sends[0]["idempotency_key"],
-            self.sid
-        );
+        let bus = self.bus.lock().unwrap();
+        assert_eq!(bus.sends[0]["idempotency_key"], self.sid);
+        assert_eq!(bus.sends[0]["opening_only"], true);
+    }
+
+    async fn reconcile(&mut self) -> NodeCheckpoint {
+        crate::reconcile::reconcile_run(&self.deps, &self.def, &mut self.run)
+            .await
+            .unwrap();
+        self.run.nodes["task1"].clone()
     }
 
     fn status(&self, current: &str, opening: Option<&str>) {
         self.bus.lock().unwrap().status = json!({"session_id":self.sid,"turn_id":current,
-            "send_turn_id":opening,"status":"running"});
+            "send_turn_id":opening,"guarded_send_turn_id":opening,"status":"running"});
     }
 }
 
@@ -184,6 +195,9 @@ async fn guarded_dispatch_recovers_only_the_opening_turn() {
     );
     assert!(cp.turn_id.is_none());
     fixture.status("first", Some("first"));
+    fixture.bus.lock().unwrap().status["guarded_send_turn_id"] = Value::Null;
+    assert_eq!(fixture.dispatch().await.state, NodeState::Pending);
+    fixture.status("first", Some("first"));
     let cp = fixture.dispatch().await;
     assert_eq!(cp.state, NodeState::Running);
     assert_eq!(cp.turn_id.as_deref(), Some("first"));
@@ -191,6 +205,19 @@ async fn guarded_dispatch_recovers_only_the_opening_turn() {
     let bus = fixture.bus.lock().unwrap();
     assert_eq!(bus.sends.len(), 1);
     assert!(bus.stops.is_empty());
+}
+
+#[tokio::test]
+async fn guarded_dispatch_recovers_legacy_witnesses_with_the_original_evidence() {
+    let mut fixture = Dispatch::new().await;
+    fixture.lose_ack().await;
+    fixture.run.nodes.get_mut("task1").unwrap().guarded_opening = false;
+    fixture.status("first", Some("first"));
+    fixture.bus.lock().unwrap().status["guarded_send_turn_id"] = Value::Null;
+    let checkpoint = fixture.dispatch().await;
+    assert_eq!(checkpoint.state, NodeState::Running);
+    assert_eq!(checkpoint.turn_id.as_deref(), Some("first"));
+    assert_eq!(fixture.bus.lock().unwrap().sends.len(), 1);
 }
 
 #[tokio::test]
@@ -243,7 +270,7 @@ async fn guarded_dispatch_retries_a_failed_stop_after_restart() {
     fixture.run = fixture.bus.lock().unwrap().saved.clone().unwrap();
     // Even if status no longer shows the mismatch, only the stop may be retried.
     fixture.status("first", Some("first"));
-    let cp = fixture.dispatch().await;
+    let cp = fixture.reconcile().await;
     assert_eq!(cp.state, NodeState::Failed);
     assert!(!cp.guarded_stop_pending);
     assert!(cp.result_error.unwrap().contains("original Harness send"));
@@ -255,6 +282,59 @@ async fn guarded_dispatch_retries_a_failed_stop_after_restart() {
             .all(|stop| stop["session_id"] == fixture.sid)
     );
     assert_eq!(bus.sends.len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_dispatch_expires_an_unconfirmed_send_without_resending_or_stopping() {
+    let mut fixture = Dispatch::new().await;
+    fixture.lose_ack().await;
+    fixture.def.nodes.get_mut("task1").unwrap().timeout_ms = Some(1);
+    fixture.run.nodes.get_mut("task1").unwrap().sent_at = Some(fixture.deps.now_ms() - 1);
+    let cp = fixture.dispatch().await;
+    assert_eq!(cp.state, NodeState::Failed);
+    assert!(cp.result_error.unwrap().contains("node timeout"));
+    let bus = fixture.bus.lock().unwrap();
+    assert_eq!(bus.sends.len(), 1);
+    assert!(bus.stops.is_empty());
+}
+
+#[tokio::test]
+async fn guarded_dispatch_requires_an_opening_only_acknowledgement() {
+    let mut fixture = Dispatch::new().await;
+    fixture.bus.lock().unwrap().send_reply =
+        json!({"session_id":fixture.sid,"turn_id":"other","accepted":true,"merged":true});
+    let cp = fixture.dispatch().await;
+    assert_eq!(cp.state, NodeState::Pending);
+    assert!(cp.turn_id.is_none());
+}
+
+#[tokio::test]
+async fn guarded_reconciliation_persists_and_retries_a_later_turn_stop() {
+    let mut fixture = Dispatch::new().await;
+    fixture.bus.lock().unwrap().send_reply =
+        json!({"session_id":fixture.sid,"turn_id":"first","accepted":true,"opened":true});
+    assert_eq!(fixture.dispatch().await.state, NodeState::Running);
+    fixture.status("later", Some("first"));
+    fixture.bus.lock().unwrap().reject_next_stop = true;
+    let checkpoint = fixture.reconcile().await;
+    assert!(checkpoint.guarded_stop_pending);
+    assert!(matches!(
+        crate::timeout::timeout_action(&checkpoint, 1, 0, fixture.deps.now_ms() + 10),
+        crate::timeout::TimeoutAction::StillWaiting
+    ));
+    assert!(matches!(
+        decide(&fixture.def, &fixture.run),
+        TickDecision::Park
+    ));
+
+    fixture.run = fixture.bus.lock().unwrap().saved.clone().unwrap();
+    fixture.status("first", Some("first"));
+    let checkpoint = fixture.reconcile().await;
+    assert_eq!(checkpoint.state, NodeState::Failed);
+    assert!(!checkpoint.guarded_stop_pending);
+    let bus = fixture.bus.lock().unwrap();
+    assert_eq!(bus.sends.len(), 1);
+    assert!(bus.stops.len() >= 2);
 }
 
 #[tokio::test]

@@ -74,6 +74,30 @@ pub(crate) async fn harness_stop_session(
     true
 }
 
+/// Persist the decision before stopping an owned session that advanced to a
+/// different turn. A later status reply cannot undo the decision.
+pub(crate) async fn stop_mismatched_session(
+    deps: &Deps,
+    record: &mut crate::types::WorkflowRunRecord,
+    uid: &str,
+    dispatch_timeout_ms: u64,
+) -> Result<(), crate::error::WorkflowError> {
+    let checkpoint = record.nodes.get_mut(uid).expect("guarded checkpoint");
+    let session_id = checkpoint.session_id.clone().expect("guarded session");
+    if !checkpoint.guarded_stop_pending {
+        checkpoint.guarded_stop_pending = true;
+        crate::state::put_run(&deps.iii, record).await?;
+    }
+    if harness_stop_session(deps, &session_id, dispatch_timeout_ms).await {
+        let checkpoint = record.nodes.get_mut(uid).expect("guarded checkpoint");
+        checkpoint.guarded_stop_pending = false;
+        checkpoint.state = crate::types::NodeState::Failed;
+        checkpoint.result_error =
+            Some("guarded session does not match the original Harness send".into());
+    }
+    Ok(())
+}
+
 /// Read the session tree, then `harness::stop` it. The sessions to dispose, or `None`
 /// when the stop failed.
 async fn stop_tree<F, Fut>(session_id: &str, call: &F) -> Option<Vec<String>>

@@ -34,6 +34,8 @@ pub struct StatusReport {
     pub turn_id: Option<String>,
     /// The turn accepted for the requested send key, even if the session has since advanced.
     pub send_turn_id: Option<String>,
+    /// The first turn accepted by an opening-only send for the requested key.
+    pub guarded_send_turn_id: Option<String>,
     pub status: TurnStatus,
     pub step: u64,
     pub turn_count: u32,
@@ -112,6 +114,11 @@ impl Serialize for StatusReport {
         report.serialize_entry("session_id", &self.session_id)?;
         report.serialize_entry("turn_id", &self.turn_id)?;
         serialize_optional(&mut report, "send_turn_id", &self.send_turn_id)?;
+        serialize_optional(
+            &mut report,
+            "guarded_send_turn_id",
+            &self.guarded_send_turn_id,
+        )?;
         report.serialize_entry("status", &self.status)?;
         report.serialize_entry("step", &self.step)?;
         report.serialize_entry("turn_count", &self.turn_count)?;
@@ -244,11 +251,11 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
     if record.status.is_terminal() {
         crate::session_status::spawn_project(deps, record.clone());
     }
-    let send_turn_id = match req.idempotency_key.as_deref() {
+    let send_turn_ids = match req.idempotency_key.as_deref() {
         Some(key) if record.session_id == req.session_id => {
-            crate::state::send_turn_id(&deps.iii, key, &record, cfg.session_timeout_ms).await?
+            crate::state::send_turn_ids(&deps.iii, key, &record, cfg.session_timeout_ms).await?
         }
-        _ => None,
+        _ => crate::state::SendTurnIds::default(),
     };
     let queued = if req.verbose {
         Some(crate::state::list_queued(&deps.iii, &req.session_id, cfg.session_timeout_ms).await?)
@@ -293,7 +300,8 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
     Ok(Some(StatusReport {
         session_id: record.session_id.clone(),
         turn_id: Some(record.turn_id.clone()),
-        send_turn_id,
+        send_turn_id: send_turn_ids.turn_id,
+        guarded_send_turn_id: send_turn_ids.guarded_turn_id,
         status: record.status,
         step: record.step,
         turn_count: record.turn_count,

@@ -1016,6 +1016,14 @@ fn queue_key(session_id: &str, id: &str) -> String {
 struct OpeningSend {
     key: String,
     turn_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    opening_only: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SendTurnIds {
+    pub turn_id: Option<String>,
+    pub guarded_turn_id: Option<String>,
 }
 
 pub(crate) async fn prepare_opening_send(
@@ -1023,11 +1031,13 @@ pub(crate) async fn prepare_opening_send(
     session_id: &str,
     key: &str,
     turn_id: &str,
+    opening_only: bool,
     timeout_ms: u64,
 ) -> Result<(), HarnessError> {
     let opening = OpeningSend {
         key: key.into(),
         turn_id: turn_id.into(),
+        opening_only,
     };
     let value = serde_json::to_value(opening).map_err(|e| HarnessError::State(e.to_string()))?;
     state_set(iii, OPENING_SEND_SCOPE, session_id, value, timeout_ms).await
@@ -1035,12 +1045,12 @@ pub(crate) async fn prepare_opening_send(
 
 /// A preparation alone can survive a failed first turn write. Match it to the
 /// opening ID committed with the session before reporting that send as accepted.
-pub(crate) async fn send_turn_id(
+pub(crate) async fn send_turn_ids(
     iii: &IIIClient,
     key: &str,
     turn: &TurnRecord,
     timeout_ms: u64,
-) -> Result<Option<String>, HarnessError> {
+) -> Result<SendTurnIds, HarnessError> {
     if let Some(original) = &turn.opening_turn_id {
         let value = state_get(iii, OPENING_SEND_SCOPE, &turn.session_id, timeout_ms).await?;
         let prepared: Option<OpeningSend> = serde_json::from_value(value)
@@ -1049,13 +1059,19 @@ pub(crate) async fn send_turn_id(
             && opening.key == key
             && opening.turn_id == *original
         {
-            return Ok(Some(opening.turn_id));
+            return Ok(SendTurnIds {
+                guarded_turn_id: opening.opening_only.then(|| opening.turn_id.clone()),
+                turn_id: Some(opening.turn_id),
+            });
         }
     }
-    Ok(get_idem(iii, key, timeout_ms)
-        .await?
-        .filter(|send| send.session_id == turn.session_id)
-        .map(|send| send.turn_id))
+    Ok(SendTurnIds {
+        turn_id: get_idem(iii, key, timeout_ms)
+            .await?
+            .filter(|send| send.session_id == turn.session_id)
+            .map(|send| send.turn_id),
+        guarded_turn_id: None,
+    })
 }
 
 pub async fn get_idem(
