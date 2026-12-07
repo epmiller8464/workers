@@ -175,7 +175,9 @@ The caller's canonical directory contains two disjoint author checkout roots.
 
 Workflow validates the exact approved graph, launch input, caller, binary and
 checkout roots before recording a marked start. It waits for the exclusive
-approval claim and native run binding before sending Task 1. A successful proof
+approval claim and native run binding before sending Task 1. The Bike controller
+checks that Approval Gate holds both authors' tools before writing the binding,
+and checks Task 2's gate again before selecting the receipt. A successful proof
 turn waits for the selected operator receipt. Only that receipt can produce the
 proof result. It binds the original Task 1 text, exact candidate commit, named
 checks and protected Git blobs. Structured submissions cannot settle a guarded
@@ -191,11 +193,13 @@ workers together. Workflow requests an opening-only send and recovers it using
 records the matching turn ID with the first turn before enqueueing it. It carries
 that ID through later turns, so a lost acknowledgement is recoverable even if the
 usual deduplication write fails. A later turn in the same owned session fails
-the checkpoint after Harness acknowledges the stop. Workflow saves the pending
-stop before calling Harness and retries it after a failure or restart, including
-when reconciliation detects the later turn after a successful send.
+the checkpoint once Harness acknowledges the stop or reports the session is idle
+with no wake pending. Workflow saves the pending stop before calling Harness
+and retries unconfirmed stops after a failure or restart, including when
+reconciliation detects the later turn after a successful send.
 If a witnessed send stays ambiguous through the node deadline, Workflow fails the
-node and keeps the one-send guarantee. An explicit `harness/invalid_request` fails
+node and keeps the one-send guarantee. A failing pre-send status probe also has
+a bounded retry window. An explicit `harness/invalid_request` fails
 the node immediately. Workflow checks the proof deadline under the shared lease
 so a receipt selected after that deadline cannot release Task 2.
 A matching already accepted turn can be adopted after it has begun its

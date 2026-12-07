@@ -1159,7 +1159,7 @@ async fn arm_wake(stack: &Stack, id: &str, session_id: &str) {
     stack.deps.bindings().await.reserve(&binding).await.unwrap();
 }
 
-async fn stop_with(stack: &Stack, session_id: &str, quiet_deadlines: bool) {
+async fn stop_with(stack: &Stack, session_id: &str, quiet_deadlines: bool) -> bool {
     harness::functions::stop::handle(
         &stack.deps,
         harness::functions::stop::StopRequest {
@@ -1169,7 +1169,8 @@ async fn stop_with(stack: &Stack, session_id: &str, quiet_deadlines: bool) {
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .stopping
 }
 
 fn turn_field(stack: &Stack, session_id: &str, field: &str) -> Value {
@@ -1184,8 +1185,10 @@ fn turn_field(stack: &Stack, session_id: &str, field: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quiet_stop_flags_the_parked_sessions_of_the_tree_and_only_those() {
     let stack = Stack::new("completed").await;
+    assert!(!stop_with(&stack, "child2", true).await);
     arm_wake(&stack, "wake", "grandchild1").await;
-    stop_with(&stack, "child2", true).await;
+    assert!(stop_with(&stack, "child2", true).await);
+    assert!(stop_with(&stack, "child2", true).await);
     assert_eq!(turn_field(&stack, "grandchild1", "abort"), true);
     assert_ne!(
         turn_field(&stack, "child2", "abort"),
@@ -1198,7 +1201,7 @@ async fn a_quiet_stop_flags_the_parked_sessions_of_the_tree_and_only_those() {
 async fn a_plain_stop_leaves_a_parked_session_to_its_next_wake() {
     let stack = Stack::new("completed").await;
     arm_wake(&stack, "wake", "grandchild1").await;
-    stop_with(&stack, "child2", false).await;
+    assert!(!stop_with(&stack, "child2", false).await);
     assert_ne!(turn_field(&stack, "grandchild1", "abort"), true);
 }
 

@@ -510,6 +510,8 @@ class BikeController:
             binding = bound_run(self.approval, self.approval_sha, run_id)
             if self.store.observe(f"runs/{run_id}/binding.json") is None:
                 self._pre_release(workflow_pid)
+                for uid in EDIT_PATHS:
+                    self.native.require_manual_gate(AUTHOR_TOOLS, binding["sessions"][uid])
             self.store.seal(f"claims/{self.approval_id}.json", binding)
             self.store.seal(f"runs/{run_id}/binding.json", binding)
             return binding
@@ -779,6 +781,7 @@ class BikeController:
             old = self.store.observe(selected_path)
             require(old is None or old[0]["attempt_id"] == attempt, "another Task 1 receipt is already selected")
             if old is None:
+                self.native.require_manual_gate(AUTHOR_TOOLS, binding["sessions"]["task2"])
                 require(
                     _clean(second) and _head(second) in {parent, task1_commit}, "consumer checkout moved or is dirty"
                 )

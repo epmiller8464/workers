@@ -431,6 +431,7 @@ pub(crate) enum Fired {
     Waiting,
     StopMismatchedSession,
     Blocked(String),
+    GuardedProbeError(String),
     SendError(String),
 }
 
@@ -589,7 +590,12 @@ async fn fire_node(
             // between session creation and turn persistence.
             Ok(_) if has_witness => return Ok(Fired::Waiting),
             Ok(_) => {}
-            Err(_) if witness.is_some() => return Ok(Fired::Waiting),
+            Err(_) if has_witness => return Ok(Fired::Waiting),
+            Err(error) if witness.is_some() => {
+                return Ok(Fired::GuardedProbeError(format!(
+                    "harness::status: {error}"
+                )));
+            }
             Err(e) => return Ok(Fired::SendError(e.to_string())),
         }
     }
@@ -865,7 +871,7 @@ async fn fire_ready(
             cfg.default_pending_timeout_ms,
             cfg.max_node_retries,
         );
-        let err = match fired {
+        let (err, may_have_sent) = match fired {
             Fired::Running => continue,
             Fired::Waiting => {
                 let cp = record.nodes.get_mut(uid).expect("reserved node");
@@ -893,7 +899,8 @@ async fn fire_ready(
                 }
                 continue;
             }
-            Fired::SendError(err) => err,
+            Fired::GuardedProbeError(err) => (err, false),
+            Fired::SendError(err) => (err, true),
         };
         let Some(cp) = record.nodes.get_mut(uid) else {
             continue;
@@ -902,11 +909,11 @@ async fn fire_ready(
         if crate::timeout::is_permanent_send_error(&err) {
             continue;
         }
-        if cp.state == NodeState::Failed {
+        if cp.state == NodeState::Failed && may_have_sent {
             expired.extend(cp.session_id.clone());
         }
         if transient.is_none() {
-            tracing::warn!(run_id = %record.run_id, node = %uid, error = %err, "harness::send failed; retrying on a later tick");
+            tracing::warn!(run_id = %record.run_id, node = %uid, error = %err, "Harness dispatch failed");
             transient = Some(err);
         }
     }

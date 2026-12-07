@@ -209,8 +209,13 @@ pub(crate) async fn stop_one(deps: &Deps, req: StopRequest) -> Result<StopOutcom
                             ..Default::default()
                         });
                     }
-                    if req.quiet_deadlines {
-                        flag_parked_turn(deps, &mut record, cfg.session_timeout_ms).await?;
+                    if req.quiet_deadlines
+                        && flag_parked_turn(deps, &mut record, cfg.session_timeout_ms).await?
+                    {
+                        return Ok(StopOutcome {
+                            stopping: true,
+                            ..Default::default()
+                        });
                     }
                 }
                 // The finalize kept the lock through its reseed: the turn it seeded
@@ -371,12 +376,15 @@ async fn flag_parked_turn(
     deps: &Deps,
     record: &mut crate::types::turn::TurnRecord,
     timeout_ms: u64,
-) -> Result<(), HarnessError> {
-    if !record.abort && crate::bindings::session_expects_wake(deps, record).await {
+) -> Result<bool, HarnessError> {
+    if !crate::bindings::session_expects_wake(deps, record).await {
+        return Ok(false);
+    }
+    if !record.abort {
         record.abort = true;
         crate::state::put_turn(&deps.iii, record, timeout_ms).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Take back the turn a finished one still promises: the stop reached the session

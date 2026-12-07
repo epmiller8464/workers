@@ -7,10 +7,12 @@ from contextlib import redirect_stdout
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bike import (  # noqa: E402
+    BikeController,
     ProtectedStore,
     _clean,
     _expected_tree,
@@ -18,9 +20,10 @@ from bike import (  # noqa: E402
     _head,
     prepare_approval,
 )
-from bike_core import EDIT_PATHS  # noqa: E402
+from bike_core import AUTHOR_TOOLS, EDIT_PATHS, bound_run  # noqa: E402
 from scooter import (  # noqa: E402
     Blocked,
+    Native,
     _bike_selected_integrated,
     _bike_suite_status,
     bike_hosted_destination,
@@ -119,10 +122,8 @@ class ScopedGitTests(unittest.TestCase):
         self.assertTrue(_clean(self.second))
         self.assertEqual(_head(self.second), self.baseline)
 
-    def test_approval_pins_git_modes_and_exact_clean_worktrees(self):
-        manifest = self.root / "runtime.json"
-        manifest.write_bytes(b"{}")
-        draft = {
+    def approval_draft(self):
+        return {
             "version": 1,
             "approval_id": "f8210129-e8c1-4e48-8911-d53b9a0a4dac",
             "repo_id": "test:workers",
@@ -142,6 +143,11 @@ class ScopedGitTests(unittest.TestCase):
             "edit_paths": EDIT_PATHS,
             "edit_anchors": {"task1": "    return None", "task2": "    return None"},
         }
+
+    def test_approval_pins_git_modes_and_exact_clean_worktrees(self):
+        manifest = self.root / "runtime.json"
+        manifest.write_bytes(b"{}")
+        draft = self.approval_draft()
         policy = {"allow": ["workflow::start"], "model": "bike-local", "provider": "scripted"}
         approval = prepare_approval(draft, policy, manifest)
         self.assertEqual(approval["baseline_sha"], self.baseline)
@@ -159,6 +165,47 @@ class ScopedGitTests(unittest.TestCase):
         (self.second / "unexpected").write_text("untracked")
         with self.assertRaisesRegex(ValueError, "unqualified"):
             prepare_approval(draft, policy, manifest)
+
+    def test_launch_checks_each_author_gate_before_installing_the_binding(self):
+        manifest = self.root / "runtime.json"
+        manifest.write_bytes(b"{}")
+        draft = self.approval_draft()
+        approval_id = draft["approval_id"]
+        policy = {"allow": ["workflow::start"], "model": "bike-local", "provider": "scripted"}
+        approval = prepare_approval(draft, policy, manifest)
+        approval_sha = self.store.install_approval(approval)
+        native = Native("/iii", "ws://127.0.0.1:49134")
+        controller = BikeController(native, self.store, approval_id, manifest)
+        run_id = "r_" + "a" * 32
+        binding = bound_run(controller.approval, approval_sha, run_id)
+        self.store.seal(f"launches/{approval_id}.hold.json", {"turn_id": "opening"})
+
+        claim_path = f"claims/{approval_id}.json"
+        binding_path = f"runs/{run_id}/binding.json"
+
+        def check_gate(tools, session):
+            self.assertEqual(tools, AUTHOR_TOOLS)
+            self.assertIsNone(self.store.observe(claim_path))
+            self.assertIsNone(self.store.observe(binding_path))
+            if session == binding["sessions"]["task2"]:
+                raise Blocked("Approval Gate must hold coder::update-file")
+
+        with (
+            patch.object(controller, "_find_run", return_value=run_id),
+            patch("bike._check_mount"),
+            patch.object(native, "require_manual_gate", side_effect=check_gate) as gate,
+        ):
+            with self.assertRaisesRegex(Blocked, "Approval Gate must hold coder::update-file"):
+                controller.launch(123)
+            self.assertIsNone(self.store.observe(claim_path))
+            self.assertIsNone(self.store.observe(binding_path))
+            self.assertEqual(
+                [call.args for call in gate.call_args_list],
+                [(AUTHOR_TOOLS, binding["sessions"][uid]) for uid in EDIT_PATHS],
+            )
+            gate.side_effect = None
+            self.assertEqual(controller.launch(123), binding)
+            self.assertEqual(self.store.observe(binding_path)[0], binding)
 
 
 class BikeSuiteEvidenceTests(unittest.TestCase):

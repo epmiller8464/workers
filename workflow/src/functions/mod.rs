@@ -45,12 +45,15 @@ impl Deps {
 /// Best-effort `harness::stop` of a node's session tree, then disposal of the tree's
 /// observers: a stopped session parked on a wake still wakes on a delivery, while
 /// disposing its last wake after the stop ends it as cancelled with no new turn.
-/// Returns whether Harness acknowledged the initial stop. Observer disposal runs
-/// in the background after that acknowledgement.
-pub(crate) async fn harness_stop_session(
+pub(crate) async fn harness_stop_session(deps: &Deps, session_id: &str, dispatch_timeout_ms: u64) {
+    stop_session(deps, session_id, dispatch_timeout_ms, false).await;
+}
+
+async fn stop_session(
     deps: &Deps,
     session_id: &str,
     dispatch_timeout_ms: u64,
+    require_confirmation: bool,
 ) -> bool {
     let iii = deps.iii.clone();
     let call = move |function_id: &'static str, payload: serde_json::Value| {
@@ -65,7 +68,7 @@ pub(crate) async fn harness_stop_session(
             .await
         }
     };
-    let Some(sessions) = stop_tree(session_id, &call).await else {
+    let Some(sessions) = stop_tree(session_id, &call, require_confirmation).await else {
         return false;
     };
     let root = session_id.to_string();
@@ -88,7 +91,7 @@ pub(crate) async fn stop_mismatched_session(
         checkpoint.guarded_stop_pending = true;
         crate::state::put_run(&deps.iii, record).await?;
     }
-    if harness_stop_session(deps, &session_id, dispatch_timeout_ms).await {
+    if stop_session(deps, &session_id, dispatch_timeout_ms, true).await {
         let checkpoint = record.nodes.get_mut(uid).expect("guarded checkpoint");
         checkpoint.guarded_stop_pending = false;
         checkpoint.state = crate::types::NodeState::Failed;
@@ -98,9 +101,13 @@ pub(crate) async fn stop_mismatched_session(
     Ok(())
 }
 
-/// Read the session tree, then `harness::stop` it. The sessions to dispose, or `None`
-/// when the stop failed.
-async fn stop_tree<F, Fut>(session_id: &str, call: &F) -> Option<Vec<String>>
+/// Read the session tree, then `harness::stop` it. Return the sessions to dispose
+/// once the stop succeeds and any required confirmation is available.
+async fn stop_tree<F, Fut>(
+    session_id: &str,
+    call: &F,
+    require_confirmation: bool,
+) -> Option<Vec<String>>
 where
     F: Fn(&'static str, serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, Error>>,
@@ -108,10 +115,37 @@ where
     // Tree first: a session a finishing spawn adds later is not flagged by the stop, so disposing its wake starts a turn.
     let sessions = session_tree(session_id, call).await;
     let stop = serde_json::json!({ "session_id": session_id, "quiet_deadlines": true });
-    if let Err(error) = call("harness::stop", stop).await {
-        // A wake disposed from a session the stop did not flag wakes it with a new turn.
-        tracing::warn!(session_id, %error, "harness::stop failed; keeping its observers");
-        return None;
+    let reply = match call("harness::stop", stop).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            // A wake disposed from a session the stop did not flag wakes it with a new turn.
+            tracing::warn!(session_id, %error, "harness::stop failed; keeping its observers");
+            return None;
+        }
+    };
+    if require_confirmation && reply["stopping"] != true {
+        // A false reply can mean a new turn took over while the stop held for the lock.
+        let targets = std::iter::once(session_id).chain(
+            sessions
+                .iter()
+                .map(String::as_str)
+                .filter(|sid| *sid != session_id),
+        );
+        for sid in targets {
+            let status = call("harness::status", serde_json::json!({"session_id": sid}))
+                .await
+                .ok()?;
+            if !status.is_null()
+                && (status["session_id"] != sid
+                    || status["expects_wake"] != false
+                    || !matches!(
+                        status["status"].as_str(),
+                        Some("completed" | "cancelled" | "failed")
+                    ))
+            {
+                return None;
+            }
+        }
     }
     Some(sessions)
 }
@@ -525,7 +559,7 @@ mod tests {
                 _ => Ok(Value::Null),
             })
         };
-        if let Some(sessions) = super::stop_tree("root", &call).await {
+        if let Some(sessions) = super::stop_tree("root", &call, false).await {
             super::dispose_tree("root", sessions, &call).await;
         }
         calls.into_inner()

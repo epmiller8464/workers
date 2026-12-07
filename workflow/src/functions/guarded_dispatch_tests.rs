@@ -8,10 +8,12 @@ use tokio_tungstenite::tungstenite::Message;
 #[derive(Default)]
 struct Bus {
     status: Value,
+    reject_status: bool,
     send_reply: Value,
     send_error: String,
     drop_send_reply: bool,
     reject_next_stop: bool,
+    stop_unacknowledged: bool,
     sends: Vec<Value>,
     stops: Vec<Value>,
     disposed: Vec<Value>,
@@ -28,6 +30,9 @@ impl Bus {
                 }
             }
             "harness::status" => {
+                if self.reject_status {
+                    return Err("temporary status failure".into());
+                }
                 let mut status = self.status.clone();
                 if data.get("idempotency_key") != data.get("session_id")
                     && let Some(report) = status.as_object_mut()
@@ -53,6 +58,7 @@ impl Bus {
                 if self.stops.len() == 2 {
                     self.cleanup_finished.notify_one();
                 }
+                return Ok(json!({"stopping": !self.stop_unacknowledged}));
             }
             "harness::session-tree" => {
                 return Ok(json!({"sessions":[{"session_id":data["root_session_id"]}]}));
@@ -282,6 +288,53 @@ async fn guarded_dispatch_retries_a_failed_stop_after_restart() {
             .all(|stop| stop["session_id"] == fixture.sid)
     );
     assert_eq!(bus.sends.len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_stop_retries_an_unacknowledged_stop_while_the_session_is_live() {
+    let mut fixture = Dispatch::new().await;
+    fixture.lose_ack().await;
+    fixture.status("later", Some("first"));
+    fixture.bus.lock().unwrap().stop_unacknowledged = true;
+    let cp = fixture.dispatch().await;
+    assert!(cp.guarded_stop_pending);
+    assert_eq!(cp.state, NodeState::Pending);
+    {
+        let mut bus = fixture.bus.lock().unwrap();
+        assert_eq!(bus.stops.len(), 1);
+        assert!(bus.disposed.is_empty());
+        bus.status["status"] = json!("completed");
+        bus.status["expects_wake"] = json!(false);
+    }
+    fixture.run = fixture.bus.lock().unwrap().saved.clone().unwrap();
+    let cp = fixture.reconcile().await;
+    assert_eq!(cp.state, NodeState::Failed);
+    assert!(!cp.guarded_stop_pending);
+    let bus = fixture.bus.lock().unwrap();
+    assert!(bus.stops.len() >= 2);
+    assert_eq!(bus.sends.len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_status_probe_times_out_without_sending_or_stopping_an_unowned_session() {
+    let mut fixture = Dispatch::new().await;
+    fixture.bus.lock().unwrap().reject_status = true;
+    let cp = fixture.dispatch().await;
+    assert_eq!(cp.state, NodeState::Pending);
+    assert!(cp.dispatch_witness.is_none());
+    assert!(cp.send_failed_at.is_some());
+    fixture.def.nodes.get_mut("task1").unwrap().timeout_ms = Some(1);
+    fixture.run.nodes.get_mut("task1").unwrap().send_failed_at = Some(fixture.deps.now_ms() - 1);
+    let cp = fixture.dispatch().await;
+    assert_eq!(cp.state, NodeState::Failed);
+    assert!(
+        cp.result_error
+            .unwrap()
+            .contains("temporary status failure")
+    );
+    let bus = fixture.bus.lock().unwrap();
+    assert!(bus.sends.is_empty());
+    assert!(bus.stops.is_empty());
 }
 
 #[tokio::test]
