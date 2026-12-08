@@ -3028,6 +3028,7 @@ fn investigation_request(
         model: Some(record.model.model.clone()),
         provider: Some(record.model.provider.clone()),
         idempotency_key: Some(record.evaluation_id.clone()),
+        opening_only: false,
         session: Some(SessionInit {
             title: Some(format!("Harness monitor: {}", record.session_id)),
             metadata: Some(metadata.clone()),

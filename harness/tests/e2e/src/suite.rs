@@ -381,6 +381,7 @@ async fn execute(
                 model: Some(subject.model.clone()),
                 provider: Some(subject.provider.clone()),
                 idempotency_key: Some(format!("e2e:{run_id}:{}:send", spec.id)),
+                opening_only: false,
                 session: Some(SessionInit {
                     title: Some(format!("Harness E2E: {}", spec.id)),
                     metadata: Some(json!({

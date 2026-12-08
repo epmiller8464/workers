@@ -26,6 +26,7 @@ use crate::types::turn::{IdemRecord, TurnRecord};
 
 pub const TURN_SCOPE: &str = "harness_turn";
 pub const IDEM_SCOPE: &str = "harness_idem";
+pub(crate) const OPENING_SEND_SCOPE: &str = "harness_opening_send";
 pub const QUEUE_SCOPE: &str = "harness_queue";
 /// Per-session anonymous-usage bookkeeping (`usage_report::UsageRow`): which
 /// milestones and outcomes this session has already announced.
@@ -122,7 +123,12 @@ pub(crate) async fn state_set(
     value: Value,
     timeout_ms: u64,
 ) -> Result<(), HarnessError> {
-    if is_deletion_scope(scope) || matches!(scope, crate::ask_store::SCOPE | IDEM_SCOPE) {
+    if is_deletion_scope(scope)
+        || matches!(
+            scope,
+            crate::ask_store::SCOPE | IDEM_SCOPE | OPENING_SEND_SCOPE
+        )
+    {
         for _ in 0..8 {
             let current = state_get(iii, scope, key, timeout_ms).await?;
             if cas_value(
@@ -163,7 +169,12 @@ pub(crate) async fn state_delete(
     key: &str,
     timeout_ms: u64,
 ) -> Result<(), HarnessError> {
-    if is_deletion_scope(scope) || matches!(scope, crate::ask_store::SCOPE | IDEM_SCOPE) {
+    if is_deletion_scope(scope)
+        || matches!(
+            scope,
+            crate::ask_store::SCOPE | IDEM_SCOPE | OPENING_SEND_SCOPE
+        )
+    {
         return state_set(iii, scope, key, Value::Null, timeout_ms).await;
     }
     run_hidden(
@@ -874,9 +885,10 @@ fn is_unregistered_accessor(error: &HarnessError) -> bool {
 /// Every scope the private namespace claims, and so every scope the
 /// `harness::state::*` accessors serve: one list, so the claim and the
 /// routing ([`is_binding_scope`]) cannot drift apart.
-const PRIVATE_SCOPES: [&str; 9] = [
+const PRIVATE_SCOPES: [&str; 10] = [
     crate::ask_store::SCOPE,
     IDEM_SCOPE,
+    OPENING_SEND_SCOPE,
     BINDING_SCOPE,
     BINDING_OWNER_SCOPE,
     crate::hooks::recall::SCOPE,
@@ -997,6 +1009,69 @@ pub async fn delete_queued(
 
 fn queue_key(session_id: &str, id: &str) -> String {
     format!("{session_id}:{id}")
+}
+
+/// Prepared under the session lock before the first keyed turn is published.
+#[derive(Serialize, Deserialize)]
+struct OpeningSend {
+    key: String,
+    turn_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    opening_only: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SendTurnIds {
+    pub turn_id: Option<String>,
+    pub guarded_turn_id: Option<String>,
+}
+
+pub(crate) async fn prepare_opening_send(
+    iii: &IIIClient,
+    session_id: &str,
+    key: &str,
+    turn_id: &str,
+    opening_only: bool,
+    timeout_ms: u64,
+) -> Result<(), HarnessError> {
+    let opening = OpeningSend {
+        key: key.into(),
+        turn_id: turn_id.into(),
+        opening_only,
+    };
+    let value = serde_json::to_value(opening).map_err(|e| HarnessError::State(e.to_string()))?;
+    state_set(iii, OPENING_SEND_SCOPE, session_id, value, timeout_ms).await
+}
+
+/// A preparation alone can survive a failed first turn write. Match it to the
+/// opening ID committed with the session before reporting that send as accepted.
+pub(crate) async fn send_turn_ids(
+    iii: &IIIClient,
+    key: &str,
+    turn: &TurnRecord,
+    timeout_ms: u64,
+) -> Result<SendTurnIds, HarnessError> {
+    if let Some(original) = &turn.opening_turn_id {
+        let value = state_get(iii, OPENING_SEND_SCOPE, &turn.session_id, timeout_ms).await?;
+        let prepared: Option<OpeningSend> = serde_json::from_value(value)
+            .map_err(|e| HarnessError::State(format!("opening send record parse: {e}")))?;
+        if let Some(opening) = prepared
+            && opening.key == key
+            && opening.turn_id == *original
+        {
+            return Ok(SendTurnIds {
+                guarded_turn_id: opening.opening_only.then(|| opening.turn_id.clone()),
+                turn_id: Some(opening.turn_id),
+            });
+        }
+    }
+    Ok(SendTurnIds {
+        turn_id: get_idem(iii, key, timeout_ms)
+            .await?
+            .filter(|send| send.session_id == turn.session_id)
+            .map(|send| send.turn_id),
+        guarded_turn_id: None,
+    })
 }
 
 pub async fn get_idem(
@@ -1381,6 +1456,7 @@ mod tests {
             BINDING_SCOPE,
             BINDING_OWNER_SCOPE,
             IDEM_SCOPE,
+            OPENING_SEND_SCOPE,
             crate::ask_store::SCOPE,
             crate::autocompact::LOG_SCOPE,
         ] {

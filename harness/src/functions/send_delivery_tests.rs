@@ -11,6 +11,10 @@ struct Data {
     messages: BTreeMap<String, Vec<Value>>,
     calls: Vec<(String, Value)>,
     fail_appends: usize,
+    fail_turn_write: bool,
+    fail_idem_write: bool,
+    state_at_enqueue: Option<BTreeMap<(String, String), Value>>,
+    turn_after_ensure: Option<Value>,
     gone: bool,
     delete_on_append: bool,
     metadata: Value,
@@ -25,6 +29,9 @@ impl Data {
     fn rpc(&mut self, function: &str, p: &Value, action: &Value) -> Result<Value, String> {
         self.calls.push((function.into(), p.clone()));
         if action["type"] == "enqueue" {
+            if self.fail_idem_write && function == crate::functions::TURN_ID {
+                self.state_at_enqueue = Some(self.state.clone());
+            }
             return Ok(json!({"message_receipt_id":"inert"}));
         }
         let scope = p["scope"].as_str().unwrap_or_default();
@@ -33,6 +40,9 @@ impl Data {
         match function {
             "state::get" | "harness::state::get" => Ok(self.get(scope, key)),
             "state::set" => {
+                if scope == crate::state::TURN_SCOPE && self.fail_turn_write {
+                    return Err("injected turn write failure".into());
+                }
                 if scope == SCOPE {
                     return Err("public receipt write denied".into());
                 }
@@ -52,6 +62,9 @@ impl Data {
                     .collect::<Vec<_>>()
             )),
             "harness::state::compare-and-set" => {
+                if scope == crate::state::IDEM_SCOPE && self.fail_idem_write {
+                    return Err("injected idempotency write failure".into());
+                }
                 let old = self.get(scope, key);
                 let swapped = old == p["expected"];
                 if swapped {
@@ -63,6 +76,10 @@ impl Data {
             "session::get" if self.gone => Ok(Value::Null),
             "session::get" => Ok(json!({"meta":{"session_id":session,"metadata":self.metadata}})),
             "session::ensure" => {
+                if let Some(turn) = self.turn_after_ensure.take() {
+                    self.state
+                        .insert((crate::state::TURN_SCOPE.into(), session.into()), turn);
+                }
                 Ok(json!({"created":false,"meta":{"session_id":session,"metadata":{}}}))
             }
             "session::set-meta" | "session::set-status" => Ok(json!({})),
@@ -221,6 +238,206 @@ impl Stack {
 }
 fn request(session: &str, text: &str, key: Option<&str>, prior: Option<&str>) -> SendRequest {
     serde_json::from_value(json!({"session_id":session,"message":text,"idempotency_key":key,"options":{"continuation_entry_id":prior}})).unwrap()
+}
+
+fn opening_request(session: &str, key: Option<&str>) -> SendRequest {
+    serde_json::from_value(
+        json!({"session_id":session,"message":"Start this task","model":"fixture",
+        "idempotency_key":key,"options":{"system_prompt":"Fixture","thinking_level":"low"}}),
+    )
+    .unwrap()
+}
+
+async fn keyed_status(
+    stack: &Stack,
+    session: &str,
+    key: &str,
+) -> crate::functions::status::StatusReport {
+    crate::functions::status::handle(
+        &stack.deps,
+        crate::functions::status::StatusRequest {
+            session_id: session.into(),
+            idempotency_key: Some(key.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn opening_send_is_recoverable_when_the_post_delivery_index_write_is_lost() {
+    let stack = Stack::new().await;
+    let sid = "guarded-session";
+    let key = "opening/send";
+    stack.data.lock().unwrap().fail_idem_write = true;
+    let mut opening = opening_request(sid, Some(key));
+    opening.opening_only = true;
+    let first = handle(&stack.deps, opening).await.unwrap();
+    assert_eq!(first.opened, Some(true));
+    assert!(
+        stack
+            .data
+            .lock()
+            .unwrap()
+            .get(crate::state::IDEM_SCOPE, key)
+            .is_null()
+    );
+    // Restart from the exact state visible when the first step became runnable.
+    let recovered = Stack::new().await;
+    {
+        let mut original = stack.data.lock().unwrap();
+        let mut data = recovered.data.lock().unwrap();
+        data.state = original
+            .state_at_enqueue
+            .take()
+            .expect("opening turn was enqueued");
+        data.messages = original.messages.clone();
+    }
+    drop(stack);
+    let stack = recovered;
+    let status = keyed_status(&stack, sid, key).await;
+    assert_eq!(status.send_turn_id.as_deref(), Some(first.turn_id.as_str()));
+    assert_eq!(status.guarded_send_turn_id, status.send_turn_id);
+    assert_eq!(status.turn_id, status.send_turn_id);
+    assert!(
+        keyed_status(&stack, sid, "opening_send")
+            .await
+            .send_turn_id
+            .is_none()
+    );
+
+    // Finish the original turn and let an ordinary send create the next one.
+    let mut turn = crate::state::get_turn(&stack.deps.iii, sid, 1000)
+        .await
+        .unwrap()
+        .unwrap();
+    turn.status = TurnStatus::Completed;
+    crate::state::put_turn(&stack.deps.iii, &turn, 1000)
+        .await
+        .unwrap();
+    let later = handle(&stack.deps, request(sid, "Continue", None, None))
+        .await
+        .unwrap();
+    let status = keyed_status(&stack, sid, key).await;
+    assert_ne!(later.turn_id, first.turn_id);
+    assert_eq!(status.turn_id, Some(later.turn_id));
+    assert_eq!(status.send_turn_id.as_ref(), Some(&first.turn_id));
+    assert_eq!(status.guarded_send_turn_id, status.send_turn_id);
+}
+
+#[tokio::test]
+async fn opening_only_refuses_a_turn_seeded_during_session_creation() {
+    let stack = Stack::new().await;
+    let sid = "reserved-session";
+    for status in [TurnStatus::Running, TurnStatus::Completed] {
+        stack.reset(sid, status).await;
+        {
+            let mut data = stack.data.lock().unwrap();
+            data.turn_after_ensure = data
+                .state
+                .remove(&(crate::state::TURN_SCOPE.into(), sid.into()));
+            assert!(data.turn_after_ensure.is_some());
+            data.calls.clear();
+        }
+        let mut request = opening_request(sid, Some("guarded"));
+        request.opening_only = true;
+        let error = handle(&stack.deps, request).await.unwrap_err();
+        assert!(matches!(error, HarnessError::InvalidRequest(_)), "{error}");
+        assert!(error.to_string().contains("session already has a turn"));
+
+        let data = stack.data.lock().unwrap();
+        assert!(data.turn_after_ensure.is_none());
+        assert!(data.get(crate::state::IDEM_SCOPE, "guarded").is_null());
+        assert!(!data.calls.iter().any(|(function, payload)| {
+            function == "session::append"
+                || payload["scope"] == crate::state::QUEUE_SCOPE
+                || payload["scope"] == crate::state::OPENING_SEND_SCOPE
+        }));
+    }
+}
+
+#[tokio::test]
+async fn opening_only_refuses_an_append_that_has_not_seeded_a_turn() {
+    let stack = Stack::new().await;
+    let sid = "unseeded-session";
+    let existing = json!({"entry_id":"earlier", "message":AgentMessage::user_text("Earlier send")});
+    stack
+        .data
+        .lock()
+        .unwrap()
+        .messages
+        .insert(sid.into(), vec![existing.clone()]);
+    let mut request = opening_request(sid, Some("guarded"));
+    request.opening_only = true;
+    let error = handle(&stack.deps, request).await.unwrap_err();
+    assert!(matches!(error, HarnessError::InvalidRequest(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("session already has transcript entries")
+    );
+    let data = stack.data.lock().unwrap();
+    assert_eq!(data.messages[sid], [existing]);
+    assert!(data.get(crate::state::TURN_SCOPE, sid).is_null());
+    assert!(data.get(crate::state::OPENING_SEND_SCOPE, sid).is_null());
+}
+
+#[tokio::test]
+async fn ordinary_send_keys_do_not_confirm_a_guarded_opening() {
+    let stack = Stack::new().await;
+    let sid = "ordinary-session";
+    let first = handle(&stack.deps, opening_request(sid, Some("ordinary")))
+        .await
+        .unwrap();
+    assert_eq!(first.opened, None);
+    let status = keyed_status(&stack, sid, "ordinary").await;
+    assert_eq!(status.send_turn_id, Some(first.turn_id.clone()));
+    assert_eq!(status.guarded_send_turn_id, None);
+
+    let mut replay = opening_request(sid, Some("ordinary"));
+    replay.opening_only = true;
+    let error = handle(&stack.deps, replay).await.unwrap_err();
+    assert!(matches!(error, HarnessError::InvalidRequest(_)), "{error}");
+
+    let queued = handle(&stack.deps, request(sid, "Later", Some("queued"), None))
+        .await
+        .unwrap();
+    assert_eq!(queued.queued, Some(true));
+    let status = keyed_status(&stack, sid, "queued").await;
+    assert_eq!(status.send_turn_id, Some(first.turn_id));
+    assert_eq!(status.guarded_send_turn_id, None);
+}
+
+#[tokio::test]
+async fn an_opening_send_that_never_committed_cannot_claim_an_unrelated_turn() {
+    let stack = Stack::new().await;
+    let sid = "interrupted-session";
+    stack.data.lock().unwrap().fail_turn_write = true;
+    let error = handle(&stack.deps, opening_request(sid, Some("interrupted")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected turn write failure"),
+        "{error}"
+    );
+    assert!(
+        crate::state::get_turn_unhydrated(&stack.deps.iii, sid, 1000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    stack.data.lock().unwrap().fail_turn_write = false;
+    handle(&stack.deps, opening_request(sid, None))
+        .await
+        .unwrap();
+    assert!(
+        keyed_status(&stack, sid, "interrupted")
+            .await
+            .send_turn_id
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

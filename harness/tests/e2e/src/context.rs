@@ -464,6 +464,8 @@ mod tests {
         StatusReport {
             session_id: "session".to_string(),
             turn_id: Some(turn_id.to_string()),
+            send_turn_id: None,
+            guarded_send_turn_id: None,
             status,
             step: 0,
             turn_count: 1,
@@ -478,6 +480,7 @@ mod tests {
             account: None,
             children: Vec::new(),
             expects_wake,
+            wake_retirement_suppressed: None,
             open_asks: 0,
             armed_wakes: None,
             queued: None,

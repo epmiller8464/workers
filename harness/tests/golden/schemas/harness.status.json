@@ -3,6 +3,13 @@
   "request_schema": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "properties": {
+      "idempotency_key": {
+        "description": "Include the original turn ID for this send key when it belongs to this session.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "session_id": {
         "type": "string"
       },
@@ -1031,6 +1038,13 @@
             "default": null,
             "description": "Why a `failed` turn failed: `code`, and `retryable` when the failure is temporary, so a later send into this session may succeed. Present in the lean report too, only on a failed turn; its `details` (a usage limit's window, reset and account) are verbose only."
           },
+          "guarded_send_turn_id": {
+            "description": "The first turn accepted by an opening-only send for the requested key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_transient_resumes": {
             "format": "uint32",
             "minimum": 0.0,
@@ -1093,6 +1107,13 @@
               "null"
             ]
           },
+          "send_turn_id": {
+            "description": "The turn accepted for the requested send key, even if the session has since advanced.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session_id": {
             "type": "string"
           },
@@ -1136,6 +1157,13 @@
             "minimum": 0.0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "wake_retirement_suppressed": {
+            "description": "The current terminal turn can have its observers removed without a wake-loss notice.",
+            "type": [
+              "boolean",
               "null"
             ]
           }

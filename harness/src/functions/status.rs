@@ -13,6 +13,9 @@ use crate::types::turn::{TurnFailure, TurnStatus};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct StatusRequest {
     pub session_id: String,
+    /// Include the original turn ID for this send key when it belongs to this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// Include the full runtime report and unmodified result.
     #[serde(default)]
     pub verbose: bool,
@@ -29,6 +32,10 @@ pub struct ChildRef {
 pub struct StatusReport {
     pub session_id: String,
     pub turn_id: Option<String>,
+    /// The turn accepted for the requested send key, even if the session has since advanced.
+    pub send_turn_id: Option<String>,
+    /// The first turn accepted by an opening-only send for the requested key.
+    pub guarded_send_turn_id: Option<String>,
     pub status: TurnStatus,
     pub step: u64,
     pub turn_count: u32,
@@ -55,6 +62,8 @@ pub struct StatusReport {
     /// still running.
     #[serde(default)]
     pub expects_wake: bool,
+    /// The current terminal turn can have its observers removed without a wake-loss notice.
+    pub wake_retirement_suppressed: Option<bool>,
     #[serde(default)]
     pub open_asks: usize,
     /// WHAT the session is parked on, when `expects_wake`: each armed wake's
@@ -106,6 +115,12 @@ impl Serialize for StatusReport {
         let mut report = serializer.serialize_map(None)?;
         report.serialize_entry("session_id", &self.session_id)?;
         report.serialize_entry("turn_id", &self.turn_id)?;
+        serialize_optional(&mut report, "send_turn_id", &self.send_turn_id)?;
+        serialize_optional(
+            &mut report,
+            "guarded_send_turn_id",
+            &self.guarded_send_turn_id,
+        )?;
         report.serialize_entry("status", &self.status)?;
         report.serialize_entry("step", &self.step)?;
         report.serialize_entry("turn_count", &self.turn_count)?;
@@ -140,6 +155,11 @@ impl Serialize for StatusReport {
 
         report.serialize_entry("children", &self.children)?;
         report.serialize_entry("expects_wake", &self.expects_wake)?;
+        serialize_optional(
+            &mut report,
+            "wake_retirement_suppressed",
+            &self.wake_retirement_suppressed,
+        )?;
         report.serialize_entry("open_asks", &self.open_asks)?;
 
         if verbose {
@@ -238,6 +258,12 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
     if record.status.is_terminal() {
         crate::session_status::spawn_project(deps, record.clone());
     }
+    let send_turn_ids = match req.idempotency_key.as_deref() {
+        Some(key) if record.session_id == req.session_id => {
+            crate::state::send_turn_ids(&deps.iii, key, &record, cfg.session_timeout_ms).await?
+        }
+        _ => crate::state::SendTurnIds::default(),
+    };
     let queued = if req.verbose {
         Some(crate::state::list_queued(&deps.iii, &req.session_id, cfg.session_timeout_ms).await?)
     } else {
@@ -281,6 +307,8 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
     Ok(Some(StatusReport {
         session_id: record.session_id.clone(),
         turn_id: Some(record.turn_id.clone()),
+        send_turn_id: send_turn_ids.turn_id,
+        guarded_send_turn_id: send_turn_ids.guarded_turn_id,
         status: record.status,
         step: record.step,
         turn_count: record.turn_count,
@@ -308,6 +336,10 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
         stop_reason: record.stop_reason.clone(),
         failure: record.failure.clone(),
         expects_wake,
+        wake_retirement_suppressed: (record.status.is_terminal()
+            && !record.continues
+            && (record.abort || record.status == TurnStatus::Cancelled))
+            .then_some(true),
         open_asks: crate::ask_store::open_count(deps, &record.session_id).await?,
         armed_wakes,
         context,

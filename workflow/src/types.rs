@@ -69,6 +69,9 @@ pub struct WorkflowDef {
     /// `depends_on` graph must be acyclic.
     // `#` / `.` / `/` are reserved for fanout-item / over-path parsing and result-key composition.
     pub nodes: BTreeMap<String, NodeDef>,
+    /// Opt-in checkpoint authority for the guarded booking graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_checkpoint: Option<crate::checkpoint::RequiredCheckpoint>,
     /// Which node's result (or nodes' results) the whole run returns.
     pub output: OutputRef,
     /// Dispatch policy inherited by every node that omits `agent.functions` (same
@@ -408,6 +411,15 @@ pub struct WorkflowRunRecord {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeCheckpoint {
     pub state: NodeState,
+    /// The guarded proof and attempt identity persisted before native send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_witness: Option<crate::checkpoint::DispatchWitness>,
+    /// New guarded sends require Harness evidence for an opening-only request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded_opening: bool,
+    /// The guarded session advanced past its opening turn and still needs confirmed cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded_stop_pending: bool,
     /// Deterministic: wf_<run_id>_<node_uid>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    checkpoint::{self, RequiredCheckpoint},
     error::WorkflowError,
     ids::new_run_id,
     state,
@@ -62,6 +63,8 @@ struct RequestWire {
     /// One sub-agent session per node, keyed by node id; an id must not contain
     /// `#`, `.` or `/`.
     nodes: BTreeMap<String, Node>,
+    /// Required independent proof for an approved guarded booking run.
+    required_checkpoint: Option<RequiredCheckpoint>,
     /// Any JSON value. Every node without `reads` or `fanout` receives it.
     #[serde(default)]
     input: Value,
@@ -231,13 +234,14 @@ const SHAPE_HINT: &str = "Shape: {\"nodes\":{\"a\":{\"task\":\"<what a does>\"},
     Node keys: task (required), reads, fanout, schema, model, profile, provider, system_prompt, \
     functions, filesystem_root, loop, label, phase, timeout_ms, retries, read_only, on_error.\n\
     Top-level keys: nodes (required), input, output, max_concurrency, default_functions, \
-    idempotency_key, notify, title.\n\
+    idempotency_key, notify, title, required_checkpoint.\n\
     Omit `model` to run a node on your own model. Omit `output` to return every node no other \
     node reads.";
 
 // The hook stamps the two `caller_*` keys, so they are known but not advertised.
 const TOP_KEYS: &[&str] = &[
     "nodes",
+    "required_checkpoint",
     "input",
     "output",
     "max_concurrency",
@@ -314,7 +318,7 @@ fn key_type(key: &str) -> Option<(&'static [&'static str], &'static str)> {
             POLICY,
             "an allow-list array, a string, or {\"allow\":[…],\"deny\":[…]}",
         ),
-        "loop" | "notify" => (OBJECT, "an object"),
+        "loop" | "notify" | "required_checkpoint" => (OBJECT, "an object"),
         "timeout_ms" | "retries" | "max_concurrency" => (NUMBER, "a non-negative integer"),
         "on_error" => (STRING, "\"fail\" or \"continue\""),
         "read_only" => (BOOL, "true or false"),
@@ -812,6 +816,7 @@ fn lower(w: RequestWire) -> StartRequest {
     let mut definition = WorkflowDef {
         version: SUPPORTED_DEF_VERSION,
         nodes,
+        required_checkpoint: w.required_checkpoint,
         output: OutputRef { from: output },
         default_functions: w.default_functions,
         max_concurrency: w.max_concurrency,
@@ -1867,6 +1872,27 @@ async fn caller_workflow_depth(
     Ok(depth)
 }
 
+async fn validate_guarded_replay(
+    deps: &Deps,
+    req: &StartRequest,
+    run_id: &str,
+) -> Result<(), WorkflowError> {
+    if req.definition.required_checkpoint.is_none() {
+        return Ok(());
+    }
+    let matches = state::get_run(&deps.iii, run_id).await?.is_some_and(|run| {
+        run.input == req.input
+            && run.caller_session_id == req.caller_session_id
+            && run.caller_fs_root == req.caller_fs_root
+    });
+    if !matches || state::get_def(&deps.iii, run_id).await?.as_ref() != Some(&req.definition) {
+        return Err(WorkflowError::InvalidDef(
+            "required checkpoint idempotency key identifies a different run".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Start a run: validate, resolve the caller session, dedupe on the idempotency
 /// key, persist the Running record, and enqueue the first tick. Fire-and-forget —
 /// the caller gets the `run_id` back immediately and receives the outcome through
@@ -1884,6 +1910,7 @@ pub async fn handle(deps: &Deps, mut req: StartRequest) -> Result<StartResponse,
         ));
     }
     validate_folders(&req.definition, req.caller_fs_root.as_deref())?;
+    checkpoint::authorize_start(&req).map_err(WorkflowError::InvalidDef)?;
 
     // The hook-stamped caller/orchestrator session; `None` for a non-agent caller.
     // Used to nest node sessions in the console, to scope the idempotency key
@@ -1907,6 +1934,7 @@ pub async fn handle(deps: &Deps, mut req: StartRequest) -> Result<StartResponse,
     if let Some(key) = &idem_key
         && let Some(run_id) = idem_hit(deps, key).await?
     {
+        validate_guarded_replay(deps, &req, &run_id).await?;
         return Ok(start_response(run_id, caller_session_id.as_deref()));
     }
 
@@ -1941,6 +1969,7 @@ pub async fn handle(deps: &Deps, mut req: StartRequest) -> Result<StartResponse,
     if let Some(key) = &idem_key
         && let Some(run_id) = idem_hit(deps, key).await?
     {
+        validate_guarded_replay(deps, &req, &run_id).await?;
         return Ok(start_response(run_id, caller_session_id.as_deref()));
     }
 
@@ -2102,6 +2131,7 @@ mod tests {
             },
             default_functions: None,
             max_concurrency: None,
+            required_checkpoint: None,
         }
     }
 
