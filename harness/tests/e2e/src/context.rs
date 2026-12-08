@@ -480,6 +480,7 @@ mod tests {
             account: None,
             children: Vec::new(),
             expects_wake,
+            wake_retirement_suppressed: None,
             open_asks: 0,
             armed_wakes: None,
             queued: None,

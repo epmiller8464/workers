@@ -1159,6 +1159,13 @@
               "integer",
               "null"
             ]
+          },
+          "wake_retirement_suppressed": {
+            "description": "The current terminal turn can have its observers removed without a wake-loss notice.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

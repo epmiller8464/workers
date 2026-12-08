@@ -62,6 +62,8 @@ pub struct StatusReport {
     /// still running.
     #[serde(default)]
     pub expects_wake: bool,
+    /// The current terminal turn can have its observers removed without a wake-loss notice.
+    pub wake_retirement_suppressed: Option<bool>,
     #[serde(default)]
     pub open_asks: usize,
     /// WHAT the session is parked on, when `expects_wake`: each armed wake's
@@ -153,6 +155,11 @@ impl Serialize for StatusReport {
 
         report.serialize_entry("children", &self.children)?;
         report.serialize_entry("expects_wake", &self.expects_wake)?;
+        serialize_optional(
+            &mut report,
+            "wake_retirement_suppressed",
+            &self.wake_retirement_suppressed,
+        )?;
         report.serialize_entry("open_asks", &self.open_asks)?;
 
         if verbose {
@@ -329,6 +336,10 @@ pub async fn handle(deps: &Deps, req: StatusRequest) -> Result<Option<StatusRepo
         stop_reason: record.stop_reason.clone(),
         failure: record.failure.clone(),
         expects_wake,
+        wake_retirement_suppressed: (record.status.is_terminal()
+            && !record.continues
+            && (record.abort || record.status == TurnStatus::Cancelled))
+            .then_some(true),
         open_asks: crate::ask_store::open_count(deps, &record.session_id).await?,
         armed_wakes,
         context,

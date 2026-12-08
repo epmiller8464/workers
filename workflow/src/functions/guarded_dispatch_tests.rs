@@ -14,11 +14,14 @@ struct Bus {
     drop_send_reply: bool,
     reject_next_stop: bool,
     stop_unacknowledged: bool,
+    live_after_stops: BTreeSet<usize>,
+    reject_stop: Option<usize>,
     sends: Vec<Value>,
     stops: Vec<Value>,
+    observers: Vec<String>,
     disposed: Vec<Value>,
+    reject_dispose: Option<String>,
     saved: Option<WorkflowRunRecord>,
-    cleanup_finished: Arc<tokio::sync::Notify>,
 }
 
 impl Bus {
@@ -51,20 +54,45 @@ impl Bus {
             }
             "harness::stop" => {
                 self.stops.push(data.clone());
-                if std::mem::take(&mut self.reject_next_stop) {
+                let number = self.stops.len();
+                if std::mem::take(&mut self.reject_next_stop) || self.reject_stop == Some(number) {
                     assert!(self.saved.as_ref().unwrap().nodes["task1"].guarded_stop_pending);
                     return Err("temporary stop failure".into());
                 }
-                if self.stops.len() == 2 {
-                    self.cleanup_finished.notify_one();
+                if self.live_after_stops.contains(&number) {
+                    self.status["turn_id"] = json!(format!("queued-{number}"));
+                    self.status["status"] = json!("running");
+                } else if !self.stop_unacknowledged {
+                    self.status["status"] = json!("cancelled");
+                    self.status["expects_wake"] = json!(!self.observers.is_empty());
+                    self.status["wake_retirement_suppressed"] = json!(true);
                 }
                 return Ok(json!({"stopping": !self.stop_unacknowledged}));
             }
             "harness::session-tree" => {
-                return Ok(json!({"sessions":[{"session_id":data["root_session_id"]}]}));
+                let root = &data["root_session_id"];
+                return Ok(
+                    json!({"root_session_id":root,"complete":true,"sessions":[{"session_id":root}]}),
+                );
             }
-            "harness::observers::list" => return Ok(json!({"observers":[{"observer_id":"wake"}]})),
-            "harness::observers::dispose" => self.disposed.push(data.clone()),
+            "harness::observers::list" => {
+                let observers: Vec<_> = self
+                    .observers
+                    .iter()
+                    .map(|id| json!({"observer_id": id}))
+                    .collect();
+                return Ok(json!({"observers":observers}));
+            }
+            "harness::observers::dispose" => {
+                let id = data["observer_id"].as_str().unwrap();
+                if self.reject_dispose.as_deref() == Some(id) {
+                    return Err("temporary disposal failure".into());
+                }
+                self.disposed.push(data.clone());
+                let removed = self.observers.iter().any(|observer| observer == id);
+                self.observers.retain(|observer| observer != id);
+                return Ok(json!({"removed":removed}));
+            }
             "workflow::tick" => return Ok(json!({"message_receipt_id":"queued"})),
             "engine::workers::register" => return Ok(json!({"success":true})),
             other => panic!("unexpected dispatch call {other}"),
@@ -93,7 +121,10 @@ impl Dispatch {
     async fn new() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let bus = Arc::new(Mutex::new(Bus::default()));
+        let bus = Arc::new(Mutex::new(Bus {
+            observers: vec!["wake".into()],
+            ..Bus::default()
+        }));
         let calls = bus.clone();
         let (connected, ready) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
@@ -240,17 +271,6 @@ async fn guarded_dispatch_stops_a_later_turn_only_in_the_owned_session() {
     let cp = fixture.dispatch().await;
     assert_eq!(cp.state, NodeState::Failed, "later turn was adopted");
     assert!(cp.result_error.unwrap().contains("original Harness send"));
-    let cleanup = {
-        let bus = fixture.bus.lock().unwrap();
-        assert!(
-            !bus.stops.is_empty(),
-            "failed checkpoint left its owned session running"
-        );
-        bus.cleanup_finished.clone()
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), cleanup.notified())
-        .await
-        .expect("cleanup did not finish disposing the session's observers");
     let bus = fixture.bus.lock().unwrap();
     assert_eq!(
         bus.stops,
@@ -312,6 +332,71 @@ async fn guarded_stop_retries_an_unacknowledged_stop_while_the_session_is_live()
     assert!(!cp.guarded_stop_pending);
     let bus = fixture.bus.lock().unwrap();
     assert!(bus.stops.len() >= 2);
+    assert_eq!(bus.sends.len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_stop_checks_the_current_turn_after_both_positive_replies() {
+    let mut fixture = Dispatch::new().await;
+    fixture.lose_ack().await;
+    fixture.status("later", Some("first"));
+    fixture.bus.lock().unwrap().live_after_stops = BTreeSet::from([1, 3]);
+
+    let cp = fixture.dispatch().await;
+    assert_eq!(cp.state, NodeState::Pending);
+    assert!(cp.guarded_stop_pending);
+    assert!(fixture.bus.lock().unwrap().disposed.is_empty());
+
+    let cp = fixture.reconcile().await;
+    assert_eq!(cp.state, NodeState::Pending);
+    assert!(cp.guarded_stop_pending);
+    assert_eq!(fixture.bus.lock().unwrap().disposed.len(), 1);
+
+    let cp = fixture.reconcile().await;
+    assert_eq!(cp.state, NodeState::Failed);
+    assert!(!cp.guarded_stop_pending);
+    assert_eq!(fixture.bus.lock().unwrap().sends.len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_stop_retries_partial_disposal_and_a_failed_final_stop_after_restart() {
+    let mut fixture = Dispatch::new().await;
+    fixture.lose_ack().await;
+    fixture.status("later", Some("first"));
+    {
+        let mut bus = fixture.bus.lock().unwrap();
+        bus.observers.push("second".into());
+        bus.reject_dispose = Some("second".into());
+        bus.reject_stop = Some(3);
+    }
+    let cp = fixture.dispatch().await;
+    assert_eq!(cp.state, NodeState::Pending);
+    assert!(cp.guarded_stop_pending);
+    {
+        let mut bus = fixture.bus.lock().unwrap();
+        assert_eq!(bus.observers, ["second"]);
+        assert_eq!(bus.stops.len(), 1);
+        bus.reject_dispose = None;
+        fixture.run = bus.saved.clone().unwrap();
+    }
+
+    let cp = fixture.reconcile().await;
+    assert_eq!(cp.state, NodeState::Pending);
+    assert!(cp.guarded_stop_pending);
+    {
+        let bus = fixture.bus.lock().unwrap();
+        assert!(bus.observers.is_empty());
+        assert_eq!(bus.stops.len(), 3);
+        fixture.run = bus.saved.clone().unwrap();
+        assert!(fixture.run.nodes["task1"].guarded_stop_pending);
+    }
+
+    let cp = fixture.reconcile().await;
+    assert_eq!(cp.state, NodeState::Failed);
+    assert!(!cp.guarded_stop_pending);
+    let bus = fixture.bus.lock().unwrap();
+    assert_eq!(bus.disposed.len(), 2);
+    assert_eq!(bus.stops.len(), 5);
     assert_eq!(bus.sends.len(), 1);
 }
 

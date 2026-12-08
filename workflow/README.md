@@ -192,11 +192,11 @@ workers together. Workflow requests an opening-only send and recovers it using
 `guarded_send_turn_id`. Harness prepares the opening key in private State and
 records the matching turn ID with the first turn before enqueueing it. It carries
 that ID through later turns, so a lost acknowledgement is recoverable even if the
-usual deduplication write fails. A later turn in the same owned session fails
-the checkpoint once Harness acknowledges the stop or reports the session is idle
-with no wake pending. Workflow saves the pending stop before calling Harness
-and retries unconfirmed stops after a failure or restart, including when
-reconciliation detects the later turn after a successful send.
+usual deduplication write fails. Workflow saves a pending stop when an owned
+session advances to a later turn. It reads back the current status after stopping,
+waits until observer removal is safe, then removes the observers and stops again.
+The checkpoint fails only after Workflow confirms the session tree is idle and
+its observer lists are empty. Unfinished cleanup retries after failure or restart.
 If a witnessed send stays ambiguous through the node deadline, Workflow fails the
 node and keeps the one-send guarantee. A failing pre-send status probe also has
 a bounded retry window. An explicit `harness/invalid_request` fails

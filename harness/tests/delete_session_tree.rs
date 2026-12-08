@@ -1190,6 +1190,18 @@ async fn a_quiet_stop_flags_the_parked_sessions_of_the_tree_and_only_those() {
     assert!(stop_with(&stack, "child2", true).await);
     assert!(stop_with(&stack, "child2", true).await);
     assert_eq!(turn_field(&stack, "grandchild1", "abort"), true);
+    let status = harness::functions::status::handle(
+        &stack.deps,
+        harness::functions::status::StatusRequest {
+            session_id: "grandchild1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.expects_wake);
+    assert_eq!(status.wake_retirement_suppressed, Some(true));
     assert_ne!(
         turn_field(&stack, "child2", "abort"),
         true,

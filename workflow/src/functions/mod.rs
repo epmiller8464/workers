@@ -53,7 +53,7 @@ async fn stop_session(
     deps: &Deps,
     session_id: &str,
     dispatch_timeout_ms: u64,
-    require_confirmation: bool,
+    guarded: bool,
 ) -> bool {
     let iii = deps.iii.clone();
     let call = move |function_id: &'static str, payload: serde_json::Value| {
@@ -68,7 +68,10 @@ async fn stop_session(
             .await
         }
     };
-    let Some(sessions) = stop_tree(session_id, &call, require_confirmation).await else {
+    if guarded {
+        return clean_up_guarded_session(session_id, &call).await.is_some();
+    }
+    let Some(sessions) = stop_tree(session_id, &call).await else {
         return false;
     };
     let root = session_id.to_string();
@@ -101,52 +104,126 @@ pub(crate) async fn stop_mismatched_session(
     Ok(())
 }
 
-/// Read the session tree, then `harness::stop` it. Return the sessions to dispose
-/// once the stop succeeds and any required confirmation is available.
-async fn stop_tree<F, Fut>(
-    session_id: &str,
-    call: &F,
-    require_confirmation: bool,
-) -> Option<Vec<String>>
+/// Read the session tree, then `harness::stop` it. Return the sessions to dispose.
+async fn stop_tree<F, Fut>(session_id: &str, call: &F) -> Option<Vec<String>>
 where
     F: Fn(&'static str, serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, Error>>,
 {
     // Tree first: a session a finishing spawn adds later is not flagged by the stop, so disposing its wake starts a turn.
     let sessions = session_tree(session_id, call).await;
-    let stop = serde_json::json!({ "session_id": session_id, "quiet_deadlines": true });
-    let reply = match call("harness::stop", stop).await {
-        Ok(reply) => reply,
-        Err(error) => {
-            // A wake disposed from a session the stop did not flag wakes it with a new turn.
-            tracing::warn!(session_id, %error, "harness::stop failed; keeping its observers");
+    if let Err(error) = call("harness::stop", stop_payload(session_id)).await {
+        // A wake disposed from a session the stop did not flag wakes it with a new turn.
+        tracing::warn!(session_id, %error, "harness::stop failed; keeping its observers");
+        return None;
+    }
+    Some(sessions)
+}
+
+fn stop_payload(session_id: &str) -> serde_json::Value {
+    serde_json::json!({"session_id": session_id, "quiet_deadlines": true})
+}
+
+/// The persisted pending stop covers the whole sequence. A retry re-lists the
+/// tree and observers, so a lost reply or worker exit can replay it safely.
+async fn clean_up_guarded_session<F, Fut>(session_id: &str, call: &F) -> Option<()>
+where
+    F: Fn(&'static str, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, Error>>,
+{
+    use serde_json::json;
+
+    let sessions = guarded_session_tree(session_id, call).await?;
+    call("harness::stop", stop_payload(session_id)).await.ok()?;
+    // Stopping can acknowledge an old compaction while a queued turn takes over.
+    for sid in &sessions {
+        let status = call("harness::status", json!({"session_id": sid}))
+            .await
+            .ok()?;
+        if !session_is_quiet(&status, sid, true) {
             return None;
         }
-    };
-    if require_confirmation && reply["stopping"] != true {
-        // A false reply can mean a new turn took over while the stop held for the lock.
-        let targets = std::iter::once(session_id).chain(
-            sessions
-                .iter()
-                .map(String::as_str)
-                .filter(|sid| *sid != session_id),
-        );
-        for sid in targets {
-            let status = call("harness::status", serde_json::json!({"session_id": sid}))
-                .await
-                .ok()?;
-            if !status.is_null()
-                && (status["session_id"] != sid
-                    || status["expects_wake"] != false
-                    || !matches!(
-                        status["status"].as_str(),
-                        Some("completed" | "cancelled" | "failed")
-                    ))
-            {
-                return None;
-            }
+    }
+
+    for sid in &sessions {
+        let list = call("harness::observers::list", json!({"session_id": sid}))
+            .await
+            .ok()?;
+        for row in list["observers"].as_array()? {
+            let observer_id = row["observer_id"].as_str().filter(|id| !id.is_empty())?;
+            let reply = call(
+                "harness::observers::dispose",
+                json!({"session_id": sid, "observer_id": observer_id}),
+            )
+            .await
+            .ok()?;
+            // A concurrent removal (or a retry) can report that it is already absent.
+            reply["removed"].as_bool()?;
         }
     }
+
+    // An observer may already have delivered between the stop and its removal.
+    call("harness::stop", stop_payload(session_id)).await.ok()?;
+    if guarded_session_tree(session_id, call).await? != sessions {
+        return None;
+    }
+    for sid in &sessions {
+        let list = call("harness::observers::list", json!({"session_id": sid}))
+            .await
+            .ok()?;
+        let status = call("harness::status", json!({"session_id": sid}))
+            .await
+            .ok()?;
+        if !list["observers"].as_array()?.is_empty() || !session_is_quiet(&status, sid, false) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn session_is_quiet(status: &serde_json::Value, sid: &str, allow_suppressed_wakes: bool) -> bool {
+    status.is_null()
+        || (status["session_id"] == sid
+            && matches!(
+                status["status"].as_str(),
+                Some("completed" | "cancelled" | "failed")
+            )
+            && (status["expects_wake"] == false
+                || (allow_suppressed_wakes && status["wake_retirement_suppressed"] == true)))
+}
+
+async fn guarded_session_tree<F, Fut>(session_id: &str, call: &F) -> Option<Vec<String>>
+where
+    F: Fn(&'static str, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, Error>>,
+{
+    let tree = call(
+        "harness::session-tree",
+        serde_json::json!({"root_session_id": session_id}),
+    )
+    .await
+    .ok()?;
+    let complete = tree["complete"].as_bool()?;
+    let mut sessions = tree["sessions"]
+        .as_array()?
+        .iter()
+        .map(|row| {
+            row["session_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if tree["root_session_id"] != session_id {
+        return None;
+    }
+    if !complete && sessions.is_empty() {
+        // Harness reports an unknown root as an empty, incomplete tree.
+        sessions.push(session_id.to_owned());
+    } else if !complete || !sessions.iter().any(|sid| sid == session_id) {
+        return None;
+    }
+    sessions.sort_unstable();
     Some(sessions)
 }
 
@@ -190,8 +267,7 @@ where
         }
     }
     // A delivery between the stop and the disposal starts a fresh, unflagged turn; stop it too.
-    let stop = serde_json::json!({ "session_id": session_id, "quiet_deadlines": true });
-    if let Err(error) = call("harness::stop", stop).await {
+    if let Err(error) = call("harness::stop", stop_payload(session_id)).await {
         tracing::warn!(session_id, %error, "second harness::stop failed");
     }
 }
@@ -559,7 +635,7 @@ mod tests {
                 _ => Ok(Value::Null),
             })
         };
-        if let Some(sessions) = super::stop_tree("root", &call, false).await {
+        if let Some(sessions) = super::stop_tree("root", &call).await {
             super::dispose_tree("root", sessions, &call).await;
         }
         calls.into_inner()
